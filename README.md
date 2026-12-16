@@ -258,3 +258,7 @@ CF-Pick/
 - 使用者应自行确保其使用行为符合所在国家或地区的法律法规及所接入服务商的条款；如因使用者违反相关规定产生任何责任，由使用者自行承担，与作者无关。
 
 [MIT](LICENSE) © Vardven
+
+## ⭐ Star 趋势
+
+[![Star History Chart](https://api.star-history.com/svg?repos=Vardven/CF-Pick&type=Date)](https://star-history.com/#Vardven/CF-Pick&Date)
