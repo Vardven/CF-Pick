@@ -262,3 +262,7 @@ CF-Pick/
 ## ⭐ Star 趋势
 
 [![Star History Chart](https://api.star-history.com/svg?repos=Vardven/CF-Pick&type=Date)](https://star-history.com/#Vardven/CF-Pick&Date)
+
+## 社区
+
+本项目在 [LINUX DO](https://linux.do) 社区推广，认同并感谢 LINUX DO 社区。
