@@ -1,6 +1,5 @@
 # Cloudflare 优选域名候选（一行一个）
-# 用法: TOP=20 QUIET=1 TRY=2 PARALLEL=8 bash cf-pick.sh cf-domains.txt
-# 或者直接: bash cf-pick.sh cf-domains.txt
+# 用法：在 CF-Pick 界面「候选入口 → 导入 → 优选域名库」导入，或整份粘贴到候选框
 
 skk.moe
 cloudflare-ip.mofashi.ltd
@@ -393,7 +392,6 @@ www.owlgraphic.com
 sanctuarywealth.com
 liziye.pages.dev
 www.eccu.edu
-example.com
 api2-ide.imgnxa.com
 a.pub.network
 cu.zxy88.eu.org

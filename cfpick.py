@@ -18,8 +18,10 @@ import ipaddress
 import json
 import os
 import re
+import secrets
 import socket
 import ssl
+import statistics
 import sys
 import threading
 import time
@@ -38,6 +40,12 @@ DEFAULT_PORT = 443
 # Cloudflare 只代理这 6 个 HTTPS 端口，优选就在这些端口上做
 CF_PORTS = [443, 8443, 2053, 2083, 2087, 2096]
 PORTS = list(range(5390, 5406))
+
+# 本地 API 鉴权：每次启动随机生成，注入页面占位符，前端请求头 X-CFPick-Token 带回
+API_TOKEN = secrets.token_urlsafe(32)
+MAX_BODY = 1024 * 1024          # 请求体上限 1MiB
+MAX_CANDIDATES = 5000           # 候选条数上限，超出截断并在响应里说明
+MAX_JOBS = 20000                # 单轮探测 job 总数上限，超出截断
 
 USABLE_CODES_HINT = "200/400/404 = 路径已通（源站拒绝普通请求属正常）"
 
@@ -132,7 +140,7 @@ def data_dir() -> str:
     """配置写 exe 同级目录；不可写时退回 LOCALAPPDATA。"""
     d = base_dir()
     try:
-        probe = os.path.join(d, ".write_test")
+        probe = os.path.join(d, ".write_test.%d" % os.getpid())  # 带 PID，避免双实例竞态误删
         with open(probe, "w", encoding="utf-8") as f:
             f.write("1")
         os.remove(probe)
@@ -203,10 +211,16 @@ def is_first_instance() -> bool:
 # 配置 / 候选
 # --------------------------------------------------------------------------
 def _ports_of(cfg) -> list:
-    """本次要测的端口列表：新配置读 ports，老配置退回单个 port。"""
-    raw = cfg.get("ports") or [cfg.get("port") or DEFAULT_PORT]
+    """本次要测的端口列表：新配置读 ports，老配置退回单个 port。坏类型一律回退默认。"""
+    if not isinstance(cfg, dict):
+        return [DEFAULT_PORT]
+    raw = cfg.get("ports")
+    if not isinstance(raw, (list, tuple)):
+        raw = [cfg.get("port")]
     out = []
     for v in raw:
+        if isinstance(v, bool):
+            continue
         try:
             n = int(v)
         except (TypeError, ValueError):
@@ -227,44 +241,90 @@ DEFAULT_CFG = {
     "tries": 2,
     "concurrency": 32,
     "family": "auto",
-    "max_ips": 2,
+    "max_ips": 2,           # 每地址族上限：v6、v4 各最多取这么多（不是总数）
     "auto_open": True,
     "theme": "dark",        # dark / light / pink / orange
     "skip_env_check": False,  # 只对「系统代理 / 代理进程」这类软提示生效，TUN 永远拦
 }
 
 
+def _clamp_int(v, default, lo, hi) -> int:
+    if isinstance(v, bool):
+        return default
+    try:
+        return max(lo, min(hi, int(v)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _normalize_cfg(cfg) -> dict:
+    """逐字段类型/范围归一化：手改坏配置只回退该字段，不让整轮测速崩。"""
+    src = cfg if isinstance(cfg, dict) else {}
+    out = dict(DEFAULT_CFG)
+    out["sni"] = src.get("sni").strip() if isinstance(src.get("sni"), str) else DEFAULT_SNI
+    out["ports"] = _ports_of(src)
+    out["port"] = out["ports"][0]
+    out["tries"] = _clamp_int(src.get("tries"), DEFAULT_CFG["tries"], 1, 10)
+    out["concurrency"] = _clamp_int(src.get("concurrency"), DEFAULT_CFG["concurrency"], 4, 64)
+    out["family"] = src.get("family") if src.get("family") in ("auto", "v4", "v6") else "auto"
+    # max_ips 是「每地址族」上限（v6、v4 各最多这么多），保持原语义不改默认行为
+    out["max_ips"] = _clamp_int(src.get("max_ips"), DEFAULT_CFG["max_ips"], 1, 8)
+    out["auto_open"] = src.get("auto_open") if isinstance(src.get("auto_open"), bool) else True
+    out["theme"] = src.get("theme") if src.get("theme") in THEMES else "dark"
+    out["skip_env_check"] = bool(src.get("skip_env_check")) \
+        if isinstance(src.get("skip_env_check"), bool) else False
+    return out
+
+
 def load_cfg() -> dict:
-    cfg = dict(DEFAULT_CFG)
-    legacy_port = True
+    data = {}
     try:
         with open(CFG_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        if isinstance(data, dict):
-            cfg.update({k: v for k, v in data.items() if k in DEFAULT_CFG})
-            legacy_port = "ports" not in data
+            loaded = json.load(f)
+        if isinstance(loaded, dict):
+            data = {k: v for k, v in loaded.items() if k in DEFAULT_CFG}
     except Exception:
         pass
-    # 老配置只存了单个 port：升成 ports，别把人家选的端口悄悄改回 443
-    if legacy_port:
-        cfg["ports"] = _ports_of({"port": cfg.get("port")})
+    # 老配置只存了单个 port：_ports_of 会退回读 port，别把人家选的端口悄悄改回 443
+    cfg = _normalize_cfg({**DEFAULT_CFG, **data})
+    dirty = False
     # 老版本把示例域名当默认值存进了配置：一律清空，让输入框回到空白
-    if str(cfg.get("sni") or "").strip().lower() == LEGACY_SNI:
+    if cfg["sni"].lower() == LEGACY_SNI:
         cfg["sni"] = ""
-        save_cfg(cfg)          # 顺手把磁盘上的旧值也抹掉，别让配置文件里留着假域名
-    # 主题白名单化：v1.2.x 之前的 cb（色盲友好）已下线，退回默认深色
-    if cfg.get("theme") not in THEMES:
-        cfg["theme"] = "dark"
-        save_cfg(cfg)
+        dirty = True
+    # 主题白名单化：v1.2.x 之前的 cb（色盲友好）已下线，退回默认深色（_normalize_cfg 已处理）
+    if data.get("theme") not in THEMES and "theme" in data:
+        dirty = True
+    if dirty:
+        save_cfg(cfg)          # 顺手把磁盘上的旧值也抹掉；失败不拦读取
     return cfg
 
 
-def save_cfg(cfg: dict) -> None:
+_FILE_LOCK = threading.Lock()
+
+
+def _atomic_write(path: str, text: str) -> str:
+    """临时文件 + os.replace 原子写；成功返回 ''，失败返回错误说明（不再静默吞）。"""
+    tmp = "%s.tmp.%d.%d" % (path, os.getpid(), threading.get_ident())
     try:
-        with open(CFG_FILE, "w", encoding="utf-8") as f:
-            json.dump({k: cfg.get(k, DEFAULT_CFG[k]) for k in DEFAULT_CFG}, f, ensure_ascii=False, indent=2)
-    except Exception:
-        pass
+        with _FILE_LOCK:
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(text)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+        return ""
+    except Exception as e:
+        try:
+            os.remove(tmp)
+        except Exception:
+            pass
+        return "保存失败：%s" % e
+
+
+def save_cfg(cfg: dict) -> str:
+    cfg = _normalize_cfg(cfg)
+    return _atomic_write(CFG_FILE, json.dumps(cfg, ensure_ascii=False, indent=2))
 
 
 # --------------------------------------------------------------------------
@@ -313,18 +373,15 @@ def load_candidates() -> list:
         with open(CAND_FILE, "r", encoding="utf-8", errors="ignore") as f:
             items = [ln.strip() for ln in f if ln.strip() and not ln.strip().startswith("#")]
         if items:
-            return items
+            return items[:MAX_CANDIDATES]
     except Exception:
         pass
     return []          # 文件不存在 / 空：要测什么由使用者自己粘贴或点「导入」
 
 
-def save_candidates(items: list) -> None:
-    try:
-        with open(CAND_FILE, "w", encoding="utf-8") as f:
-            f.write("\n".join(items) + ("\n" if items else ""))
-    except Exception:
-        pass
+def save_candidates(items: list) -> str:
+    items = list(items)[:MAX_CANDIDATES]
+    return _atomic_write(CAND_FILE, "\n".join(items) + ("\n" if items else ""))
 
 
 # 一个数据目录只做一次的「旧候选迁移」标记
@@ -406,6 +463,9 @@ def _sprinkle(prefixes, want: int) -> list:
     if not nets:
         return []
     want = max(1, int(want))
+    if len(nets) > want:
+        # 网段比要撒的点多：先等距抽样网段覆盖全文件，别只取文件开头 N 段
+        nets = [nets[(i * len(nets)) // want] for i in range(want)]
     out, seen = [], set()
     i = 0
     while len(out) < want and i < want * 6:
@@ -493,33 +553,79 @@ def classify(code: int) -> str:
         return "被CF拦截"
     if code in (502, 503, 504) or 520 <= code <= 527 or code == 530:
         return "回源异常"
-    if 100 <= code <= 499:
+    if 200 <= code <= 499:
         return "可用"
-    return "可用"
+    # code=0（无有效状态行）、1xx 中间响应、其余 5xx（500/501/505…）都不是可用入口
+    return "响应异常"
+
+
+_STATUS_RE = re.compile(r"^HTTP/\d\.\d (\d{3})(?:\s|$)")
+
+
+def _final_status(buf: bytes):
+    """从已收到的字节里找最终状态码。
+
+    返回 (code, complete)：complete=False 表示还要继续读（状态行没收全，
+    或只收到 100/103 这类 1xx 中间响应）；complete=True 时 code 为最终状态码，
+    解析不出合法状态行时 code=0。
+    """
+    expecting_status = True
+    lines = buf.split(b"\r\n")
+    # 最后一截没有 \r\n 结尾，是没收全的半行，不能拿来判定
+    for raw in lines[:-1]:
+        line = raw.decode("latin-1", "ignore")
+        if expecting_status:
+            m = _STATUS_RE.match(line)
+            if not m:
+                return 0, True
+            code = int(m.group(1))
+            if 100 <= code <= 199:
+                expecting_status = False      # 中间响应：跳过它的头，等最终状态行
+                continue
+            return code, True
+        if line == "":
+            expecting_status = True           # 中间响应的头结束了，下一行应是最终状态行
+    return 0, False
 
 
 def probe(ip: str, fam: int, sni: str, port: int, timeout: float = 6.0):
-    """返回 (毫秒 | None, 状态码或负值, 错误文本)"""
+    """返回 (毫秒 | None, 状态码或负值, 错误文本)。timeout 是总截止，不是每步各 6 秒。"""
     t0 = time.perf_counter()
+    deadline = t0 + timeout
     sock = None
+
+    def arm():
+        left = deadline - time.perf_counter()
+        if left <= 0:
+            raise socket.timeout("probe deadline")
+        sock.settimeout(left)
+
     try:
         sock = socket.socket(fam, socket.SOCK_STREAM)
-        sock.settimeout(timeout)
+        arm()
         if fam == socket.AF_INET6:
             sock.connect((ip, port, 0, 0))
         else:
             sock.connect((ip, port))
+        arm()
         ssock = CTX.wrap_socket(sock, server_hostname=sni)
         sock = ssock
-        ssock.settimeout(timeout)
+        arm()
         ssock.sendall(REQ_TMPL.format(sni=sni).encode())
-        buf = ssock.recv(160)
-        ms = (time.perf_counter() - t0) * 1000.0
+        buf = b""
+        while len(buf) < 16384:               # 上限防对端无限灌数据拖住
+            arm()
+            chunk = ssock.recv(min(1024, 16384 - len(buf)))
+            if not chunk:
+                break
+            buf += chunk
+            code, complete = _final_status(buf)
+            if complete:
+                return (time.perf_counter() - t0) * 1000.0, code, ""
         if not buf:
             return None, -1, "空响应"
-        head = buf.split(b"\r\n", 1)[0].decode("latin-1", "ignore")
-        m = re.search(r"\b(\d{3})\b", head)
-        return ms, (int(m.group(1)) if m else 0), ""
+        # EOF / 读满上限仍没有最终状态行：响应异常（code=0），不冒充可用
+        return (time.perf_counter() - t0) * 1000.0, 0, ""
     except (socket.timeout, TimeoutError):
         return None, -1, "超时"
     except ssl.SSLError:
@@ -534,6 +640,37 @@ def probe(ip: str, fam: int, sni: str, port: int, timeout: float = 6.0):
                 sock.close()
             except Exception:
                 pass
+
+
+def normalize_sni(raw: str):
+    """校验并归一化 SNI 主机名。返回 (归一化域名, '') 或 ('', 错误说明)。
+
+    拒绝带端口 / 空格 / CRLF / IP / 非法字符；Unicode 域名转 punycode，
+    保证 TLS server_hostname 与 Host 头用的是同一个值。
+    """
+    s = str(raw or "").strip()
+    if not s:
+        return "", "SNI / Host 不能为空"
+    if any(c.isspace() or ord(c) < 32 for c in s) or any(c in s for c in "/\\:@[]_"):
+        return "", "SNI 只能填域名（不要带端口、路径或空格），例如 cdn.example.com"
+    s = s.rstrip(".")
+    try:
+        ipaddress.ip_address(s)
+        return "", "SNI 不能填 IP 地址，要填套了 Cloudflare 的域名"
+    except ValueError:
+        pass
+    try:
+        ascii_sni = s.encode("idna").decode("ascii").lower()
+    except Exception:
+        return "", "SNI 不是合法域名"
+    labels = ascii_sni.split(".")
+    if len(labels) < 2 or len(ascii_sni) > 253 or labels[-1].isdigit():
+        return "", "SNI 不是合法域名"
+    for lab in labels:
+        if not (1 <= len(lab) <= 63) or lab.startswith("-") or lab.endswith("-") \
+                or not re.fullmatch(r"[a-z0-9-]+", lab):
+            return "", "SNI 不是合法域名"
+    return ascii_sni, ""
 
 
 def resolve(cand: str, port: int, family: str) -> list:
@@ -567,6 +704,12 @@ class State:
         self.cfg = dict(DEFAULT_CFG)
         self.phase = "idle"
         self.finished = ""
+        self.run_id = 0
+        self.finish_reason = ""       # "" | "done" | "stopped" | "error"
+        self.duration = 0.0           # 本轮真实耗时，结束后不增长
+        self.candidate_total = 0
+        self.entries_total = 0        # 最终条目数（解析失败/非CF + job），完成文案用这个
+        self.truncated = False        # job 超上限被截断
 
     def reset(self, cfg):
         self.results = []
@@ -577,19 +720,54 @@ class State:
         self.cfg = cfg
         self.phase = "resolve"
         self.finished = ""
+        self.run_id += 1
+        self.finish_reason = ""
+        self.duration = 0.0
+        self.candidate_total = 0
+        self.entries_total = 0
+        self.truncated = False
         self.running = True
 
 
 STATE = State()
 
 
-def _resolve_all(items, cfg):
+def _finish_run(reason: str) -> None:
+    """统一收尾：正常完成 / 停止 / 崩溃都走这里，保证 phase/finished/duration 对得上。"""
+    with STATE.lock:
+        if reason == "done":
+            STATE.done = STATE.total
+        STATE.running = False
+        STATE.phase = "idle"
+        STATE.finished = time.strftime("%H:%M:%S")
+        STATE.finish_reason = reason
+        STATE.duration = round(time.time() - STATE.t0, 1) if STATE.t0 else 0.0
+
+
+def _blank_entry(cand, family, ip, status, tries):
+    """解析失败 / 非CF 条目也带齐 port/asn/score 键，和正常条目同一 schema。"""
+    return {"domain": cand, "family": family, "ip": ip, "port": None, "ms": None,
+            "status": status, "code": 0, "ok": 0, "tries": tries,
+            "usable": False, "asn": "", "score": None}
+
+
+def _resolve_all(items, cfg, stop_event):
+    """解析候选 → job 列表。返回 (jobs, truncated)。
+
+    进度口径（全程同一套）：total/done 是「工作量」——解析阶段 total=候选数、
+    done=已解析候选数；进入探测阶段 total += job 数、done 继续往上加不回退，
+    正常结束 done==total。最终条目数另记 entries_total 给完成文案用。
+    """
     jobs = []
-    per_fam_cap = max(1, int(cfg.get("max_ips", 2)))
-    with ThreadPoolExecutor(max_workers=min(64, max(8, cfg["concurrency"] * 2))) as ex:
-        futs = {ex.submit(resolve, it, _ports_of(cfg)[0], cfg["family"]): it for it in items}
+    truncated = False
+    # max_ips 是每地址族上限（v6、v4 各最多这么多），保持原语义
+    per_fam_cap = _clamp_int(cfg.get("max_ips"), DEFAULT_CFG["max_ips"], 1, 8)
+    ports = _ports_of(cfg)
+    ex = ThreadPoolExecutor(max_workers=min(64, max(8, cfg["concurrency"] * 2)))
+    futs = {ex.submit(resolve, it, ports[0], cfg["family"]): it for it in items}
+    try:
         for fut in as_completed(futs):
-            if STATE.stop.is_set():
+            if stop_event.is_set():
                 break
             cand = futs[fut]
             try:
@@ -598,11 +776,9 @@ def _resolve_all(items, cfg):
                 addrs = []
             if not addrs:
                 with STATE.lock:
-                    STATE.results.append({
-                        "domain": cand, "family": "v4" if cfg["family"] == "v4" else "v6",
-                        "ip": "-", "ms": None, "status": "解析失败", "code": 0,
-                        "ok": 0, "tries": cfg["tries"], "usable": False,
-                    })
+                    STATE.results.append(_blank_entry(
+                        cand, "v4" if cfg["family"] == "v4" else "v6",
+                        "-", "解析失败", cfg["tries"]))
             else:
                 cf_addrs = []
                 for f, ip in addrs:
@@ -611,58 +787,76 @@ def _resolve_all(items, cfg):
                         cf_addrs.append((f, ip, src))
                 if not cf_addrs:
                     with STATE.lock:
-                        STATE.results.append({
-                            "domain": cand,
-                            "family": "v6" if addrs[0][0] == socket.AF_INET6 else "v4",
-                            "ip": addrs[0][1], "ms": None, "status": "非CF节点", "code": 0,
-                            "ok": 0, "tries": cfg["tries"], "usable": False, "asn": "",
-                        })
+                        STATE.results.append(_blank_entry(
+                            cand, "v6" if addrs[0][0] == socket.AF_INET6 else "v4",
+                            addrs[0][1], "非CF节点", cfg["tries"]))
                 for fam in (socket.AF_INET6, socket.AF_INET):
                     picked = [a for a in cf_addrs if a[0] == fam][:per_fam_cap]
                     for f, ip, src in picked:
-                        for p in _ports_of(cfg):
+                        for p in ports:
+                            if len(jobs) >= MAX_JOBS:
+                                truncated = True
+                                continue
                             jobs.append((cand, f, ip, src, p))
             with STATE.lock:
                 STATE.done += 1
-    return jobs
+    finally:
+        # 停止时 cancel 未开始的解析、不等全部 getaddrinfo；已在跑的线程结果直接丢弃
+        for f in futs:
+            f.cancel()
+        ex.shutdown(wait=False, cancel_futures=True)
+    return jobs, truncated
 
 
-def _run_jobs(jobs, cfg):
+def _run_jobs(jobs, cfg, stop_event):
     tries = cfg["tries"]
     sni = cfg["sni"]
+    ex = ThreadPoolExecutor(max_workers=cfg["concurrency"])
+    futs = {}
+    collected = set()
     try:
-        with ThreadPoolExecutor(max_workers=cfg["concurrency"]) as ex:
-            futs = {}
-            for job in jobs:
-                if STATE.stop.is_set():
-                    break
-                futs[ex.submit(_one_entry, job, tries, sni)] = job
-            for fut in as_completed(futs):
+        for job in jobs:
+            if stop_event.is_set():
+                break
+            futs[ex.submit(_one_entry, job, tries, sni, stop_event)] = job
+        for fut in as_completed(futs):
+            collected.add(fut)
+            try:
+                entry = fut.result()
+            except Exception as e:
+                log("probe error: %r" % (e,))
+                entry = None
+            if entry is not None:
+                with STATE.lock:
+                    STATE.results.append(entry)
+                    STATE.done += 1
+            if stop_event.is_set():
+                break
+        if stop_event.is_set():
+            # 停止时把已经测完的 future 结果收进来，别白测
+            for fut in futs:
+                if fut in collected or not fut.done() or fut.cancelled():
+                    continue
                 try:
                     entry = fut.result()
-                except Exception as e:
-                    log("probe error: %r" % (e,))
+                except Exception:
                     continue
                 with STATE.lock:
                     STATE.results.append(entry)
                     STATE.done += 1
-                if STATE.stop.is_set():
-                    for f in futs:
-                        f.cancel()
-                    break
     finally:
-        with STATE.lock:
-            STATE.running = False
-            STATE.phase = "idle"
-            STATE.finished = time.strftime("%H:%M:%S")
+        for f in futs:
+            f.cancel()
+        ex.shutdown(wait=False, cancel_futures=True)
 
 
-def _one_entry(job, tries, sni):
+def _one_entry(job, tries, sni, stop_event=None):
     cand, fam, ip, src, port = job
     fam_name = "v6" if fam == socket.AF_INET6 else "v4"
+    stop_event = stop_event or STATE.stop
     lat, codes, err = [], [], ""
     for _ in range(tries):
-        if STATE.stop.is_set():
+        if stop_event.is_set():
             break
         ms, code, e = probe(ip, fam, sni, port)
         if ms is not None:
@@ -671,50 +865,64 @@ def _one_entry(job, tries, sni):
         else:
             err = e
     if lat:
-        ms = int(round(sum(lat) / len(lat)))
-        code = codes[-1]
-        status = classify(code)
+        ms = int(round(statistics.median(lat)))
+        # 状态按成功样本多数判定；平票优先「可用」，再取最近一次出现的
+        tally = {}
+        for i, c in enumerate(codes):
+            st = classify(c)
+            cnt, _last = tally.get(st, (0, -1))
+            tally[st] = (cnt + 1, i)
+        status = max(tally, key=lambda st: (tally[st][0], st == "可用", tally[st][1]))
+        code = [c for c in codes if classify(c) == status][-1]
+        ok = len(lat)
+        # score 惩罚丢包：成功率越低分数越差（越大越靠后）
+        score = round(ms / (ok / tries), 1) if ok else None
         return {"domain": cand, "family": fam_name, "ip": ip, "port": port, "ms": ms,
-                "status": status, "code": code, "ok": len(lat), "tries": tries,
-                "usable": status == "可用", "asn": src or ""}
+                "status": status, "code": code, "ok": ok, "tries": tries,
+                "usable": status == "可用", "asn": src or "", "score": score}
     return {"domain": cand, "family": fam_name, "ip": ip, "port": port, "ms": None,
             "status": err or "不通", "code": 0, "ok": 0, "tries": tries,
-            "usable": False, "asn": src or ""}
+            "usable": False, "asn": src or "", "score": None}
 
 
 def start_run(cfg) -> dict:
+    """启动一轮。被拒（正在测试 / 候选为空）时不重置状态、不动旧结果。"""
     with STATE.lock:
         if STATE.running:
             return {"error": "正在测试中，请先停止"}
-        STATE.reset(cfg)
         items = load_candidates()
+        if not items:
+            return {"error": "候选列表是空的，先点「导入」或粘贴几行入口"}
+        STATE.reset(cfg)
         STATE.total = len(items)
-    if not items:
-        with STATE.lock:
-            STATE.running = False
-        return {"error": "候选列表是空的，先点「导入」或粘贴几行入口"}
+        STATE.candidate_total = len(items)
+        STATE.entries_total = len(items)
+        stop_event = STATE.stop
+        run_id = STATE.run_id
 
     def work():
         try:
-            jobs = _resolve_all(items, cfg)
+            jobs, truncated = _resolve_all(items, cfg, stop_event)
+            with STATE.lock:
+                STATE.truncated = truncated
+                STATE.entries_total = len(STATE.results) + len(jobs)
+            if stop_event.is_set():
+                _finish_run("stopped")
+                return
             if not jobs:
-                with STATE.lock:
-                    STATE.running = False
-                    STATE.phase = "idle"
+                _finish_run("done")
                 return
             with STATE.lock:
-                STATE.total = len(jobs)
-                STATE.done = 0
+                STATE.total += len(jobs)      # 工作量口径：done 不回退，最终 done==total
                 STATE.phase = "probe"
-            _run_jobs(jobs, cfg)
+            _run_jobs(jobs, cfg, stop_event)
+            _finish_run("stopped" if stop_event.is_set() else "done")
         except Exception:
             log("runner crash:\n" + traceback.format_exc())
-            with STATE.lock:
-                STATE.running = False
-                STATE.phase = "idle"
+            _finish_run("error")
 
     threading.Thread(target=work, daemon=True).start()
-    return {"total": len(items), "running": True}
+    return {"total": len(items), "running": True, "run_id": run_id}
 
 
 # --------------------------------------------------------------------------
@@ -801,20 +1009,30 @@ def _ie_proxy_state() -> dict:
 
 def _winhttp_proxy() -> str:
     """WinHTTP 自己的代理配置（netsh winhttp set proxy 设的那份）。"""
+    info = None
     try:
         class _INFO(ctypes.Structure):
+            # 指针字段用 c_void_p 保留原指针，读完要 GlobalFree（c_wchar_p 会把指针丢掉）
             _fields_ = [("dwAccessType", ctypes.c_ulong),
-                        ("lpszProxy", ctypes.c_wchar_p),
-                        ("lpszProxyBypass", ctypes.c_wchar_p)]
+                        ("lpszProxy", ctypes.c_void_p),
+                        ("lpszProxyBypass", ctypes.c_void_p)]
 
         info = _INFO()
         fn = ctypes.windll.winhttp.WinHttpGetDefaultProxyConfiguration
         fn.argtypes = [ctypes.POINTER(_INFO)]
         fn.restype = ctypes.c_int
         if fn(ctypes.byref(info)) and info.dwAccessType == 3:      # NAMED_PROXY
-            return str(info.lpszProxy or "")
+            return ctypes.wstring_at(info.lpszProxy) if info.lpszProxy else ""
     except Exception:
         pass
+    finally:
+        if info is not None:
+            for ptr in (info.lpszProxy, info.lpszProxyBypass):
+                if ptr:
+                    try:
+                        ctypes.windll.kernel32.GlobalFree(ctypes.c_void_p(ptr))
+                    except Exception:
+                        pass
     return ""
 
 
@@ -937,36 +1155,63 @@ def load_ui() -> str:
     return UI_HTML
 
 
+def _state_meta() -> dict:
+    """调用方须持 STATE.lock。duration/elapsed 结束后冻结，不再增长。"""
+    if STATE.running:
+        dur = round(time.time() - STATE.t0, 1) if STATE.t0 else 0
+    else:
+        dur = STATE.duration
+    return {
+        "running": STATE.running,
+        "done": STATE.done,
+        "total": STATE.total,
+        "phase": STATE.phase,
+        "elapsed": dur,
+        "duration": dur,
+        "finished": STATE.finished,
+        "finish_reason": STATE.finish_reason,
+        "run_id": STATE.run_id,
+        "candidate_total": STATE.candidate_total,
+        "entries_total": STATE.entries_total,
+        "truncated": STATE.truncated,
+    }
+
+
 def snapshot(include_results=True) -> dict:
     with STATE.lock:
-        res = list(STATE.results)
-        return {
-            "running": STATE.running,
-            "done": STATE.done,
-            "total": STATE.total,
-            "phase": STATE.phase,
-            "elapsed": round(time.time() - STATE.t0, 1) if STATE.t0 else 0,
-            "finished": STATE.finished,
-            "results": res if include_results else [],
-        }
+        return {**_state_meta(),
+                "results": list(STATE.results) if include_results else []}
+
+
+def _csv_cell(v):
+    """防 CSV 公式注入：以 = + - @ 开头的单元格加单引号。"""
+    if isinstance(v, str) and v[:1] in ("=", "+", "-", "@"):
+        return "'" + v
+    return v
 
 
 def csv_bytes() -> bytes:
     with STATE.lock:
         res = list(STATE.results)
-    res.sort(key=lambda r: (0, r["ms"]) if r["usable"] else (1, 0))
+    # 可用按 score（已惩罚丢包）升序，不可用在后
+    res.sort(key=lambda r: (0, r.get("score") if r.get("score") is not None
+                            else (r.get("ms") or 0)) if r.get("usable") else (1, 0))
     buf = io.StringIO()
     w = csv.writer(buf)
     w.writerow(["排名", "入口", "地址族", "解析IP", "端口", "延迟(ms)", "成功次数", "状态"])
     rank = 0
     for r in res:
-        if r["usable"]:
+        if r.get("usable"):
             rank += 1
-            w.writerow([rank, r["domain"], r["family"].upper(), r["ip"], r.get("port", ""),
-                        r["ms"], "%d/%d" % (r["ok"], r["tries"]), r["status"]])
+            label = rank
         else:
-            w.writerow(["-", r["domain"], r["family"].upper(), r["ip"], r.get("port", ""),
-                        "-", "0/%d" % r["tries"], r["status"]])
+            label = "-"
+        w.writerow([label, _csv_cell(r.get("domain", "")),
+                    str(r.get("family", "")).upper(), _csv_cell(str(r.get("ip", ""))),
+                    r.get("port") if r.get("port") is not None else "",
+                    r["ms"] if r.get("ms") is not None else "-",
+                    "%d/%d" % (r.get("ok", 0), r.get("tries", 0)),
+                    _csv_cell(r.get("status", ""))])
     return ("\ufeff" + buf.getvalue()).encode("utf-8")
 
 
@@ -996,6 +1241,7 @@ def ui_state() -> dict:
 
 class Handler(BaseHTTPRequestHandler):
     server_version = APP + "/" + VERSION
+    timeout = 30                       # socket 超时，慢连接不能无限吊住线程
 
     def log_message(self, fmt, *args):
         pass
@@ -1019,20 +1265,64 @@ class Handler(BaseHTTPRequestHandler):
     def _json(self, obj, code=200):
         self._send(code, json.dumps(obj, ensure_ascii=False))
 
-    def _body(self) -> dict:
+    def _guard(self, path: str) -> bool:
+        """Host 校验（防 DNS rebinding）+ /api/* token 校验。
+
+        例外只有 /api/ping、/api/reopen（单实例探活/唤醒，只做无害动作，
+        第二个进程没有 token）。页面本身（GET /）只验 Host，token 注入在页面里。
+        """
+        port = self.server.server_address[1]
+        host = (self.headers.get("Host") or "").strip().lower()
+        if host not in ("127.0.0.1:%d" % port, "localhost:%d" % port):
+            self._json({"error": "forbidden host"}, 403)
+            return False
+        if path.startswith("/api/") and path not in ("/api/ping", "/api/reopen"):
+            given = self.headers.get("X-CFPick-Token") or ""
+            if not secrets.compare_digest(given, API_TOKEN):
+                self._json({"error": "unauthorized"}, 401)
+                return False
+        return True
+
+    def _body(self):
+        """返回 dict；出错返回 None 并把 (状态码, 说明) 放进 self._body_error。"""
+        self._body_error = None
+        raw_len = self.headers.get("Content-Length")
         try:
-            n = int(self.headers.get("Content-Length") or 0)
+            n = int(raw_len) if raw_len is not None else 0
+        except ValueError:
+            n = -1
+        if n < 0:
+            self._body_error = (400, "Content-Length 不合法")
+            return None
+        if n > MAX_BODY:
+            self.close_connection = True
+            if n <= MAX_BODY * 8:
+                try:
+                    self.rfile.read(n)   # 把已发出的 body 排空，免得客户端收到连接重置而非 413
+                except Exception:
+                    pass
+            self._body_error = (413, "请求体过大")
+            return None
+        try:
             raw = self.rfile.read(n) if n else b"{}"
-            return json.loads(raw.decode("utf-8") or "{}")
+            data = json.loads(raw.decode("utf-8") or "{}")
         except Exception:
-            return {}
+            self._body_error = (400, "请求体不是合法 JSON")
+            return None
+        if not isinstance(data, dict):
+            self._body_error = (400, "请求体必须是 JSON 对象")
+            return None
+        return data
 
     # ---- routes ----
     def do_GET(self):
         u = urlparse(self.path)
         p = u.path
+        if not self._guard(p):
+            return
         if p in ("/", "/index.html"):
-            return self._send(200, UI_HTML or load_ui(), "text/html; charset=utf-8")
+            html = (UI_HTML or load_ui()).replace("__CFPICK_TOKEN__", API_TOKEN)
+            return self._send(200, html, "text/html; charset=utf-8")
         if p == "/api/ping":
             # 带 page=1 的是网页心跳；不带的是「还有实例在跑吗」的端口探测
             if "page=1" in (u.query or ""):
@@ -1051,8 +1341,7 @@ class Handler(BaseHTTPRequestHandler):
                 # 页面右上角要显示「本地服务正在哪个端口上」，退出弹窗里也要报这个端口
                 "port": port,
                 "endpoint": "127.0.0.1:%d" % port,
-                # 候选入口每次打开都是空白，要测什么由使用者自己导入或粘贴
-                "candidates": [],
+                "candidates": load_candidates(),
                 "version": VERSION,
                 # 内嵌窗口（无边框）才需要页面画标题栏和缩放热区
                 "embed": bool(_APP.get("embed")),
@@ -1062,67 +1351,58 @@ class Handler(BaseHTTPRequestHandler):
             # 候选库（域名库 / 官方网段 / 各 AS 网段），条目现成算好随列表一起给
             return self._json({"presets": preset_list()})
         if p == "/api/progress":
-            qs = u.query
             since = 0
-            m = re.search(r"since=(\d+)", qs)
+            m = re.search(r"since=(\d+)", u.query or "")
             if m:
                 since = int(m.group(1))
             with STATE.lock:
                 total_res = len(STATE.results)
-                entries = STATE.results[since:] if since <= total_res else []
-                data = {
-                    "running": STATE.running,
-                    "done": STATE.done,
-                    "total": STATE.total,
-                    "phase": STATE.phase,
-                    "elapsed": round(time.time() - STATE.t0, 1) if STATE.t0 else 0,
-                    "since": since + len(entries),
-                    "entries": entries,
-                }
+                reset = since > total_res
+                if reset:
+                    since = 0                  # 游标越界（跨轮次）：全量重下发
+                entries = STATE.results[since:]
+                data = {**_state_meta(), "since": since + len(entries),
+                        "entries": entries, "reset": reset}
             return self._json(data)
         if p == "/api/export.csv":
             return self._send(200, csv_bytes(), "text/csv; charset=utf-8",
                               {"Content-Disposition": 'attachment; filename="cf-pick-result.csv"'})
-        if p == "/api/shutdown":
-            self._send(200, "bye", "text/plain")
-            quit_now()
-            return
-        if p == "/api/exit":
-            # GET 兜底（界面走 POST 带 mode，不会弹系统框）；这里还是让用户选一次
-            mode = ask_exit_mode()
-            self._json({"mode": mode})
-            if mode == "minimize":
-                log("exit -> minimize to tray")
-                go_tray()
-            elif mode == "exit":
-                log("exit -> quit")
-                quit_now()
-            return
+        # GET /api/shutdown、GET /api/exit 已删除：状态变更只走 POST
         self._send(404, "not found", "text/plain")
 
     def do_POST(self):
         p = urlparse(self.path).path
+        if not self._guard(p):
+            return
         body = self._body()
+        if body is None:
+            code, msg = self._body_error
+            return self._json({"error": msg}, code)
         if p == "/api/run":
             cfg = load_cfg()
-            probe = env_check()
+            probe_env = env_check()
             ignore = bool(body.get("ignore_env")) or bool(cfg.get("skip_env_check"))
             # TUN 会真的改路径，任何时候都拦；系统代理这类软提示只挡第一次（除非用户点了「仍要测速」）
-            if probe["blocked"] or (probe["soft"] and not ignore):
+            if probe_env["blocked"] or (probe_env["soft"] and not ignore):
                 log("run blocked: proxy in use -> " +
-                    "; ".join(i["label"] for i in probe["items"]))
+                    "; ".join(i["label"] for i in probe_env["items"]))
                 return self._json({"error": "检测到代理 / VPN 正在运行，先关掉再测速",
                                    "blocked": True,
-                                   "items": probe["items"],
-                                   "hard": probe["hard"],
-                                   "soft": probe["soft"]})
+                                   "items": probe_env["items"],
+                                   "hard": probe_env["hard"],
+                                   "soft": probe_env["soft"]})
             try:
-                cfg["sni"] = str(body.get("sni") or "").strip()
+                sni, sni_err = normalize_sni(body.get("sni"))
+                if sni_err:
+                    return self._json({"error": sni_err})
+                cfg["sni"] = sni
                 raw = body.get("ports")
                 if not isinstance(raw, list):
                     raw = [body.get("port")] if body.get("port") else []
                 ports = []
                 for v in raw:
+                    if isinstance(v, bool):
+                        continue
                     try:
                         n = int(v)
                     except (TypeError, ValueError):
@@ -1131,15 +1411,18 @@ class Handler(BaseHTTPRequestHandler):
                         ports.append(n)
                 cfg["ports"] = ports or _ports_of(cfg)
                 cfg["port"] = cfg["ports"][0]
-                cfg["tries"] = max(1, min(10, int(body.get("tries") or 2)))
-                cfg["concurrency"] = max(4, min(64, int(body.get("concurrency") or 32)))
+                cfg["tries"] = _clamp_int(body.get("tries"), 2, 1, 10)
+                cfg["concurrency"] = _clamp_int(body.get("concurrency"), 32, 4, 64)
                 cfg["family"] = body.get("family") if body.get("family") in ("auto", "v4", "v6") else "auto"
             except Exception:
                 return self._json({"error": "参数不合法"})
-            if not cfg["sni"]:
-                return self._json({"error": "SNI / Host 不能为空"})
-            save_cfg(cfg)
-            return self._json(start_run(cfg))
+            result = start_run(cfg)
+            if result.get("error"):
+                return self._json(result)      # 被拒时不落盘新参数
+            save_err = save_cfg(cfg)
+            if save_err:
+                result["warning"] = save_err   # 已开测，保存失败只提示不冒充启动失败
+            return self._json(result)
         if p == "/api/reopen":
             # 第二次双击 exe 时，由第二个进程调这里，让已跑着的实例把界面叫回来
             ui_reopen()
@@ -1155,13 +1438,17 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"error": "未知主题"})
             cfg = load_cfg()
             cfg["theme"] = th
-            save_cfg(cfg)
+            err = save_cfg(cfg)
+            if err:
+                return self._json({"error": err}, 500)
             return self._json({"theme": th})
         if p == "/api/env-skip":
             # 勾了「以后不再提示」：软提示（系统代理 / 代理进程）以后直接放行
             cfg = load_cfg()
             cfg["skip_env_check"] = bool(body.get("on"))
-            save_cfg(cfg)
+            err = save_cfg(cfg)
+            if err:
+                return self._json({"error": err}, 500)
             return self._json({"skip": cfg["skip_env_check"]})
         if p == "/api/win":
             # 自绘标题栏用：最小化 / 最大化 / 拖动 / 拉边框
@@ -1179,15 +1466,21 @@ class Handler(BaseHTTPRequestHandler):
             text = str(body.get("text") or "")
             items, seen = [], set()
             for ln in text.splitlines():
-                s = ln.strip()
-                if not s or s.startswith("#"):
+                s_ = ln.strip()
+                if not s_ or s_.startswith("#"):
                     continue
-                if s.lower() in seen:
+                if s_.lower() in seen:
                     continue
-                seen.add(s.lower())
-                items.append(s)
-            save_candidates(items)
-            return self._json({"count": len(items)})
+                seen.add(s_.lower())
+                items.append(s_)
+            received = len(items)
+            truncated = received > MAX_CANDIDATES
+            items = items[:MAX_CANDIDATES]
+            err = save_candidates(items)
+            if err:
+                return self._json({"error": err, "count": len(items)}, 500)
+            return self._json({"count": len(items), "received": received,
+                               "truncated": truncated})
         if p == "/api/shutdown":
             self._json({"mode": "exit"})
             quit_now()
@@ -1206,9 +1499,11 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 log("exit -> cancelled")
             return
-        self._json({"error": "unknown"})
+        self._json({"error": "unknown"}, 404)
 
     def do_OPTIONS(self):
+        if not self._guard(urlparse(self.path).path):
+            return
         self._send(204, b"", "text/plain")
 
 
@@ -1554,17 +1849,24 @@ def _spl_text(S: float) -> None:
     # logo：外圈用粗笔 + 深色填充，就成了圆环；中间补一个实心点
     ring_br = _g.CreateSolidBrush(0x00120B08)          # RGB(8,11,18)，比底略深
     ring_pen = _g.CreatePen(0, max(2, int(3.8 * S)), 0x00F4ECE8)
-    _g.SelectObject(hdc, ring_br)
-    _g.SelectObject(hdc, ring_pen)
-    cx, cy, r = int(56 * S), int(76 * S), int(21 * S)
-    _g.Ellipse(hdc, cx - r, cy - r, cx + r, cy + r)
     dot_br = _g.CreateSolidBrush(0x00F4ECE8)
-    _g.SelectObject(hdc, dot_br)
-    dr = max(2, int(5.5 * S))
-    _g.Ellipse(hdc, cx - dr, cy - dr, cx + dr, cy + dr)
-    _g.DeleteObject(ring_br)
-    _g.DeleteObject(ring_pen)
-    _g.DeleteObject(dot_br)
+    # 选中状态的对象 DeleteObject 会失败、句柄泄漏：保存旧对象，选回后再删
+    old_br = _g.SelectObject(hdc, ring_br)
+    old_pen = _g.SelectObject(hdc, ring_pen)
+    try:
+        cx, cy, r = int(56 * S), int(76 * S), int(21 * S)
+        _g.Ellipse(hdc, cx - r, cy - r, cx + r, cy + r)
+        _g.SelectObject(hdc, dot_br)
+        dr = max(2, int(5.5 * S))
+        _g.Ellipse(hdc, cx - dr, cy - dr, cx + dr, cy + dr)
+    finally:
+        if old_br:
+            _g.SelectObject(hdc, old_br)
+        if old_pen:
+            _g.SelectObject(hdc, old_pen)
+        _g.DeleteObject(ring_br)
+        _g.DeleteObject(ring_pen)
+        _g.DeleteObject(dot_br)
 
     def txt(font, color, x, y, x2, y2, s, flags=0x0020 | 0x0004):
         _g.SelectObject(hdc, f.get(font) or 0)
@@ -1750,15 +2052,26 @@ def splash_close() -> None:
     _u.PostMessageW(hwnd, SPL_WM_BYE, 0, 0)
 
 
+_TRAY_ICON = {"h": None}
+
+
 def _tray_icon():
+    """程序图标只 Extract 一次并缓存复用。
+
+    句柄正被托盘/窗口引用着，不能每次用完 DestroyIcon；以前每调用一次
+    Extract 一次又不释放，弹确认框就漏一个。现在全进程只占一个。
+    """
+    if _TRAY_ICON["h"]:
+        return _TRAY_ICON["h"]
     try:
         h = ctypes.windll.shell32.ExtractIconW(None, sys.executable, 0)
         if h:
+            _TRAY_ICON["h"] = h
             return h
     except Exception:
         pass
     try:
-        return ctypes.windll.user32.LoadIconW(None, 32512)  # IDI_APPLICATION
+        return ctypes.windll.user32.LoadIconW(None, 32512)  # IDI_APPLICATION，系统共享图标不缓存不销毁
     except Exception:
         return None
 
@@ -1888,11 +2201,15 @@ def _ask_draw_btn(hdc, key: str, S: float) -> None:
         edge, txt = (0x007171F8, 0x00A5A5FC) if not hot else (0x007171F8, 0x00C4C4FF)
     br = _g.CreateSolidBrush(fill) if fill is not None else _g.CreateSolidBrush(0x00180E0B)
     pen = _g.CreatePen(0, max(1, int(S)), edge)
+    old_br = _g.SelectObject(hdc, br)
+    old_pen = _g.SelectObject(hdc, pen)
     try:
-        _g.SelectObject(hdc, br)
-        _g.SelectObject(hdc, pen)
         _g.RoundRect(hdc, l, t, r, b, rad, rad)
     finally:
+        if old_br:
+            _g.SelectObject(hdc, old_br)
+        if old_pen:
+            _g.SelectObject(hdc, old_pen)
         _g.DeleteObject(br)
         _g.DeleteObject(pen)
     _g.SelectObject(hdc, _SHELL.get("f_ask_btn") or 0)
@@ -1994,8 +2311,24 @@ def _ask_proc(hwnd, msg, wparam, lparam):
     return _u.DefWindowProcW(hwnd, msg, wparam, lparam)
 
 
+_ASK_LOCK = threading.Lock()
+
+
 def ask_exit_mode() -> str:
-    """自绘确认框（浏览器模式的兜底路径）。返回 minimize / exit / cancel。"""
+    """自绘确认框（浏览器模式的兜底路径）。返回 minimize / exit / cancel。
+
+    并发调用（/api/exit 与状态窗关闭撞一起）只开一个框，后来者直接 cancel，
+    免得两个模态框叠着、结果互相覆盖。
+    """
+    if not _ASK_LOCK.acquire(blocking=False):
+        return "cancel"
+    try:
+        return _ask_exit_mode_locked()
+    finally:
+        _ASK_LOCK.release()
+
+
+def _ask_exit_mode_locked() -> str:
     if not HAS_SHELL:
         return "exit"
     _ASK.update(result=None, hot="", press="")
@@ -2123,7 +2456,9 @@ def auto_open_setting() -> bool:
 def set_auto_open(on: bool) -> bool:
     cfg = load_cfg()
     cfg["auto_open"] = bool(on)
-    save_cfg(cfg)
+    err = save_cfg(cfg)
+    if err:
+        log("set_auto_open: " + err)
     _AO["v"] = bool(on)
     _AO["t"] = time.time()
     log("auto_open -> %s" % ("on" if on else "off"))
@@ -2145,21 +2480,27 @@ def _draw_checkbox(hdc, x: int, y: int, S: float, on: bool) -> None:
         fill, edge = 0x00120D0A, 0x00504A45          # 深底 + 暗边
     br = _g.CreateSolidBrush(fill)
     pen = _g.CreatePen(0, max(1, int(S)), edge)
+    old_br = _g.SelectObject(hdc, br)
+    old_pen = _g.SelectObject(hdc, pen)
     try:
-        _g.SelectObject(hdc, br)
-        _g.SelectObject(hdc, pen)
         _g.RoundRect(hdc, l, t, r, b, int(9 * S), int(9 * S))
     finally:
+        if old_br:
+            _g.SelectObject(hdc, old_br)
+        if old_pen:
+            _g.SelectObject(hdc, old_pen)
         _g.DeleteObject(br)
         _g.DeleteObject(pen)
     if on:                                            # 打勾
         pen2 = _g.CreatePen(0, max(2, int(2 * S)), 0x00120F0B)
+        old_pen2 = _g.SelectObject(hdc, pen2)
         try:
-            _g.SelectObject(hdc, pen2)
             _g.MoveToEx(hdc, l + int(4 * S), t + int(8 * S), None)
             _g.LineTo(hdc, l + int(7 * S), t + int(11 * S))
             _g.LineTo(hdc, l + int(12 * S), t + int(4 * S))
         finally:
+            if old_pen2:
+                _g.SelectObject(hdc, old_pen2)
             _g.DeleteObject(pen2)
 
 

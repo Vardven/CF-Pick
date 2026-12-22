@@ -20,3 +20,7 @@ Thumbs.db
 
 # 运行时状态（页面心跳时间戳）
 page.alive
+
+# 打包出的 exe 与 data_dir 写探针残留（探针文件名带 PID 后缀）
+*.exe
+.write_test*

@@ -193,7 +193,9 @@ select:focus{border-color:color-mix(in srgb,var(--c1) 55%,transparent);box-shado
 select:disabled{opacity:.55;cursor:default}
 select option{background:var(--s3);color:var(--t1)}
 input:focus,textarea:focus{border-color:color-mix(in srgb,var(--c1) 55%,transparent);box-shadow:0 0 0 3px color-mix(in srgb,var(--c1) 10%,transparent);background:color-mix(in srgb,var(--slab) 95%,transparent)}
-input:disabled{opacity:.55}
+input:disabled,textarea:disabled{opacity:.55}
+/* 非内嵌窗口（浏览器打开 / 演示）没有自绘标题栏，最小化/最大化点了也没反应，直接藏掉 */
+body:not(.embed) #btnMin,body:not(.embed) #btnMax,body:not(.embed) .wsep{display:none}
 textarea{resize:vertical;min-height:118px;font-family:ui-monospace,"Cascadia Mono",Consolas,monospace;font-size:12px;line-height:1.65}
 .row{display:grid;grid-template-columns:1fr 1fr;gap:10px}
 .lab-note{margin-left:auto;font-size:10.5px;color:var(--t4);letter-spacing:.2px}
@@ -674,6 +676,7 @@ tr.fresh{animation:rowin .45s cubic-bezier(.2,.8,.3,1) both}
           <div>被拦截 <b id="mBlock">0</b></div>
           <div>回源异常 <b id="mOrigin">0</b></div>
           <div>非CF节点 <b id="mNonCf">0</b></div>
+          <div>响应异常 <b id="mResp">0</b></div>
           <div>不通 <b id="mDead">0</b></div>
         </div>
       </div>
@@ -791,7 +794,13 @@ tr.fresh{animation:rowin .45s cubic-bezier(.2,.8,.3,1) both}
 <script>
 "use strict";
 const $ = s => document.querySelector(s);
-const S = { running:false, done:0, total:0, since:0, t0:0, results:[], usable:[], family:"auto", poll:null,
+/* 后端服务页面时会把下面这个占位符替换成真实 token，所有 /api/* 请求都要带上。
+   演示检测时占位符必须拆开拼：若写成完整字面量，后端全量替换会把判断里的那份也换掉，恒判演示。 */
+const TOKEN = "__CFPICK_TOKEN__";
+const DEMO_MODE = location.protocol === "file:" || TOKEN === "__CFPICK_" + "TOKEN__";
+const S = { running:false, starting:false, stopping:false, offlineUnlocked:false, embed:false,
+            done:0, total:0, since:0, t0:0, results:[], usable:[], family:"auto", poll:null,
+            runId:null, finishReason:"", duration:null, entriesTotal:0,
             minimized:false, goneQuit:false, reopen:0, endpoint:"", envSkip:false };
 const MAXROWS = 20;
 const DEMO = [{"domain": "www.galgamex.net", "family": "v6", "ip": "2606:4700:8390::395e:9f27", "ms": 301, "status": "可用", "code": 404, "ok": 2, "tries": 2, "usable": true}, {"domain": "img.css.sd", "family": "v6", "ip": "2606:4700:9ad3::8dc9:5368", "ms": 304, "status": "可用", "code": 404, "ok": 2, "tries": 2, "usable": true}, {"domain": "cf2.996616.xyz", "family": "v6", "ip": "2606:4700:9a9a::396:166b", "ms": 314, "status": "可用", "code": 404, "ok": 2, "tries": 2, "usable": true}, {"domain": "cf2.996616.xyz", "family": "v6", "ip": "2606:4700:9a96::20e2:56fe", "ms": 316, "status": "可用", "code": 404, "ok": 2, "tries": 2, "usable": true}, {"domain": "www.swowd.com", "family": "v6", "ip": "2606:4700:91b4::aaa5:d6c1", "ms": 317, "status": "可用", "code": 404, "ok": 2, "tries": 2, "usable": true}, {"domain": "img.css.sd", "family": "v6", "ip": "2606:4700:9a9a::396:166b", "ms": 320, "status": "可用", "code": 404, "ok": 2, "tries": 2, "usable": true}, {"domain": "www.galgamex.net", "family": "v6", "ip": "2606:4700:9b08::93e7:7adb", "ms": 322, "status": "可用", "code": 404, "ok": 2, "tries": 2, "usable": true}, {"domain": "cdn.cnno.de", "family": "v6", "ip": "2606:4700:99e6::1f00:5835", "ms": 323, "status": "可用", "code": 404, "ok": 2, "tries": 2, "usable": true}, {"domain": "cf.777791.xyz", "family": "v6", "ip": "2606:4700:99e4::4f5e:9096", "ms": 326, "status": "可用", "code": 404, "ok": 2, "tries": 2, "usable": true}, {"domain": "cf.qq.ms", "family": "v6", "ip": "2606:4700:9a68::1252:a6df", "ms": 327, "status": "可用", "code": 404, "ok": 2, "tries": 2, "usable": true}, {"domain": "cdn.cnno.de", "family": "v6", "ip": "2606:4700:9a96::20e2:56fe", "ms": 329, "status": "可用", "code": 404, "ok": 2, "tries": 2, "usable": true}, {"domain": "cf.777791.xyz", "family": "v6", "ip": "2606:4700:91b1::c25a:fef2", "ms": 331, "status": "可用", "code": 404, "ok": 2, "tries": 2, "usable": true}, {"domain": "www.swowd.com", "family": "v6", "ip": "2606:4700:9ad3::8dc9:5368", "ms": 336, "status": "可用", "code": 404, "ok": 2, "tries": 2, "usable": true}, {"domain": "cf.qq.ms", "family": "v6", "ip": "2606:4700:9c67::76fc:1039", "ms": 358, "status": "可用", "code": 404, "ok": 2, "tries": 2, "usable": true}, {"domain": "bbs.alipansou.com", "family": "v4", "ip": "104.25.244.197", "ms": 485, "status": "可用", "code": 404, "ok": 2, "tries": 2, "usable": true}, {"domain": "eii.at", "family": "v4", "ip": "104.25.244.197", "ms": 488, "status": "可用", "code": 404, "ok": 2, "tries": 2, "usable": true}, {"domain": "mokeedev.com", "family": "v4", "ip": "172.66.134.83", "ms": 492, "status": "可用", "code": 404, "ok": 2, "tries": 2, "usable": true}, {"domain": "cf-ip-site.vov.moe", "family": "v4", "ip": "172.66.216.230", "ms": 494, "status": "可用", "code": 404, "ok": 2, "tries": 2, "usable": true}, {"domain": "224322.xyz", "family": "v4", "ip": "104.25.245.13", "ms": 494, "status": "可用", "code": 404, "ok": 2, "tries": 2, "usable": true}, {"domain": "cdn.jwcmdr.top", "family": "v4", "ip": "104.25.255.40", "ms": 494, "status": "可用", "code": 404, "ok": 2, "tries": 2, "usable": true}, {"domain": "skk.moe", "family": "v4", "ip": "172.66.132.196", "ms": 496, "status": "可用", "code": 404, "ok": 2, "tries": 2, "usable": true}, {"domain": "www.mfyx.cn", "family": "v4", "ip": "104.25.240.121", "ms": 496, "status": "可用", "code": 404, "ok": 2, "tries": 2, "usable": true}, {"domain": "www.5h.com", "family": "v4", "ip": "172.66.137.209", "ms": 497, "status": "可用", "code": 404, "ok": 2, "tries": 2, "usable": true}, {"domain": "cf.1o.ee", "family": "v4", "ip": "172.66.128.235", "ms": 499, "status": "可用", "code": 404, "ok": 2, "tries": 2, "usable": true}];
@@ -805,16 +814,31 @@ function toast(msg){
 }
 function fmtInt(n){ return Number(n||0).toLocaleString("en-US"); }
 
+/* 所有 /api/* 请求统一走这里带 token 头，别再裸 fetch */
+function apiRaw(path, opt){
+  opt = opt || {};
+  opt.headers = Object.assign({}, opt.headers, {"X-CFPick-Token": TOKEN});
+  return fetch(path, opt);
+}
 async function api(path, body){
+  if(DEMO_MODE) throw new Error("演示模式没有后端");
   const opt = body === undefined ? {cache:"no-store"} :
     {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)};
-  const r = await fetch(path, opt);
+  const r = await apiRaw(path, opt);
   if(!r.ok) throw new Error("HTTP " + r.status);
   return r.json();
 }
+function esc(v){
+  return String(v == null ? "" : v)
+    .replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;")
+    .replace(/"/g,"&quot;").replace(/'/g,"&#39;");
+}
+function modalOpen(){
+  return ["vpnMask","exitMask","goneMask"].some(id => $("#"+id).classList.contains("on"));
+}
 
 /* ---------- 连接状态：心跳探测本机服务是否还活着 ---------- */
-const CONN = {ok:false, seen:false, timer:null, delay:2500};
+const CONN = {ok:false, seen:false, timer:null, delay:2500, gen:0, inFlight:false};
 let CHIP = "off";                       // off | ok | run | done
 
 function setChip(state){
@@ -834,27 +858,72 @@ function applyConn(){
   const ok = CONN.ok;
   document.body.classList.toggle("offline", !ok);
 
-  if(!ok && S.running){                 // 测速途中掉线：停轮询、解锁界面
-    S.running = false;
+  if(!ok && S.running && !S.offlineUnlocked){
+    /* 测速途中掉线：先停轮询、解锁界面让用户能改参数，但不把任务判死——
+       后端可能还在测，重连后由 reattach() 重新挂载。开始按钮离线时禁用（见下）。 */
     clearTimeout(S.poll);
-    $("#btnStop").disabled = true;
-    ["sni","port","tries","conc","btnSave"].forEach(id=>{ $("#"+id).disabled = false; });
-    ["btnImport","btnClear"].forEach(id=>{ $("#"+id).disabled = false; });
-    document.querySelectorAll("#fam button").forEach(b=>b.disabled = false);
+    lockUI(false);
+    S.running = true;                    // lockUI 会清掉，恢复「任务可能还在跑」
+    S.offlineUnlocked = true;
+    $("#btnStop").disabled = true;       // 离线时停不了，别给假按钮
   }
 
-  $("#btnRun").disabled = !ok || S.running;
+  $("#btnRun").disabled = !ok || S.running || S.starting || DEMO_MODE;
+  $("#btnCsv").disabled = !ok || DEMO_MODE || !S.results.length;
   if(!ok){ setChip("off"); return; }
-  if(CHIP === "run" || CHIP === "done") return;   // 这两个状态归测速流程管
+  if(S.running){ setChip("run"); return; }
+  if(CHIP === "done") return;            // 「完成」状态归测速流程管，4 秒后自己落回就绪
   setChip("ok");
 }
 
+/* 断线重连后重新挂载：后端还在测就恢复轮询与游标；已经测完/停了就把最终结果同步回来 */
+async function reattach(){
+  let d;
+  try{ d = await api("/api/init"); }catch(e){ return; }
+  S.offlineUnlocked = false;
+  if(d.endpoint){
+    S.endpoint = d.endpoint;
+    $("#svcAddr").textContent = d.endpoint;
+    $("#trayAddr").textContent = d.endpoint;
+    $("#chipSvc").hidden = false;
+  }
+  if(d.results) S.results = d.results;
+  S.since = S.results.length;
+  S.done = d.done || 0; S.total = d.total || 0; S.entriesTotal = d.entries_total || 0;
+  if(d.run_id != null) S.runId = d.run_id;
+  if(d.phase) S.phase = d.phase;
+  S.finishReason = d.finish_reason || "";
+  S.duration = (d.duration != null) ? d.duration : null;
+  if(d.running){
+    S.t0 = Date.now() - (d.elapsed || 0) * 1000;
+    lockUI(true);
+    render();
+    loop();
+    toast("已重新连上，测速还在继续");
+  }else if(S.running){
+    S.running = false;
+    lockUI(false);
+    render();
+    finishText(S.finishReason);
+  }else{
+    render();
+  }
+  applyConn();
+}
+
 async function beat(){
+  if(CONN.inFlight) return;              // 防多条心跳链并发
+  CONN.inFlight = true;
+  try{ await beatOnce(); }
+  finally{ CONN.inFlight = false; }
+}
+
+async function beatOnce(){
   let ok = false, ui = null;
   try{
     const ac = new AbortController();
     const tm = setTimeout(()=>ac.abort(), 1600);
-    const r = await fetch("/api/beat?t=" + Date.now(), {cache:"no-store", signal:ac.signal});
+    const r = await apiRaw("/api/beat?t=" + Date.now(), {cache:"no-store", signal:ac.signal});
     clearTimeout(tm);
     const d = r.ok ? await r.json() : null;
     ok = !!(d && d.ok);
@@ -873,16 +942,21 @@ async function beat(){
 
   const first = !CONN.seen;
   if(ok === CONN.ok && !first) return;
+  const wasOk = CONN.ok;
   CONN.ok = ok; CONN.seen = true;
   applyConn();
   if(!first) toast(ok ? "已重新连上测速台" : "与测速台断开，程序可能已退出");
+  if(ok && !wasOk && !first) reattach();   // 重连：把后端任务重新挂回来
 }
 
 function scheduleBeat(){
+  const gen = ++CONN.gen;                // 旧链作废，保证只有一条心跳链
   clearTimeout(CONN.timer);
   CONN.timer = setTimeout(async ()=>{
-    await beat();
-    scheduleBeat();
+    if(gen !== CONN.gen) return;
+    try{ await beat(); }
+    catch(e){ /* beat 内部已兜底，这里只保调度不断 */ }
+    finally{ if(gen === CONN.gen) scheduleBeat(); }
   }, CONN.delay);
 }
 
@@ -908,17 +982,20 @@ function bindGone(){
 
 /* 彻底退出后守在这里：服务一旦重新起来，这一页直接刷新成测速台，
    于是双击 exe 是「原来的标签页活过来」，而不是又开一个新标签。 */
+let goneGen = 0;
 function watchRestart(){
+  const gen = ++goneGen;                 // 旧的探测链作废，只留一条
   clearTimeout(gonePoll);
   const tick = async ()=>{
+    if(gen !== goneGen) return;
     try{
       const ac = new AbortController();
       const tm = setTimeout(()=>ac.abort(), 1500);
-      const r = await fetch("/api/ping?t=" + Date.now(), {cache:"no-store", signal:ac.signal});
+      const r = await apiRaw("/api/ping?t=" + Date.now(), {cache:"no-store", signal:ac.signal});
       clearTimeout(tm);
       if(r.ok && (await r.text()) === "ok"){ location.reload(); return; }
     }catch(e){}
-    gonePoll = setTimeout(tick, 1800);
+    if(gen === goneGen) gonePoll = setTimeout(tick, 1800);
   };
   // 退出的接口是先回包、再延时关进程，所以头一次要等一会儿再探，
   // 否则会探到「还没死」的自己，刚盖上遮罩就刷新没了
@@ -986,12 +1063,14 @@ window.addEventListener("focus", ()=>{ if(S.goneQuit) watchRestart(); });
 /* ---------- boot ---------- */
 function applyDemo(){
   $("#sni").value = "";
-  $("#btnImport").disabled = true;
-  $("#btnImport").title = "直接打开 ui.html 时没有后端，导入不可用";
+  ["btnImport","btnRun","btnStop","btnSave","btnClear","btnCsv","btnClose"].forEach(id=>{
+    $("#"+id).disabled = true;
+    $("#"+id).title = "演示模式：直接打开 ui.html 时没有后端，这个按钮不可用";
+  });
   $("#candCount").textContent = "414 项";
   $("#cands").value = DEMO.map(r=>r.domain).join("\n");
   S.results = DEMO.map(r => Object.assign({}, r, {port: r.port || 443}));
-  S.done = 1351; S.total = 1351; S.t0 = Date.now() - 75000;
+  S.done = 1351; S.total = 1351; S.duration = 75; S.t0 = Date.now() - 75000;
   render();
   $("#fill").style.width = "100%";
   $("#progPct").textContent = "100%";
@@ -1049,7 +1128,7 @@ function applyTheme(t, save){
     b.classList.toggle("on", b.dataset.theme === THEME);
   });
   try{ localStorage.setItem("cfpick.theme", THEME); }catch(e){}
-  if(save && location.protocol !== "file:"){
+  if(save && !DEMO_MODE){
     api("/api/theme", {theme: THEME}).catch(()=>{});
   }
 }
@@ -1076,7 +1155,7 @@ document.addEventListener("keydown", e => { if(e.key === "Escape") toggleThemeMe
 
 /* ---------- 窗口按钮：最小化 / 最大化 / 关闭（关闭还是走「收托盘还是退出」那个弹窗） ---------- */
 async function winCmd(action, extra){
-  if(location.protocol === "file:") return null;
+  if(DEMO_MODE || !S.embed) return null;   // 浏览器/演示模式没有自绘窗口，点了也没用
   try{ return await api("/api/win", Object.assign({action}, extra || {})); }
   catch(e){ return null; }
 }
@@ -1115,7 +1194,7 @@ document.querySelectorAll(".rz").forEach(el => {
 });
 
 async function boot(){
-  if(location.protocol === "file:"){
+  if(DEMO_MODE){
     try{ applyTheme(localStorage.getItem("cfpick.theme") || "dark", false); }catch(e){}
     applyDemo(); return;
   }
@@ -1123,10 +1202,12 @@ async function boot(){
   try{
     const d = await api("/api/init");
     applyTheme((d.config && d.config.theme) || THEME, false);
+    S.embed = !!d.embed;
     if(d.embed) document.body.classList.add("embed");   // 内嵌窗口才需要自绘标题栏和缩放热区
     if(d.endpoint){                      // 右上角常驻显示「本地服务占用的端口」
       S.endpoint = d.endpoint;
       $("#svcAddr").textContent = d.endpoint;
+      $("#trayAddr").textContent = d.endpoint;   // 退出弹窗里的地址跟实际端口走，不写死
       $("#chipSvc").hidden = false;
     }
     S.envSkip = !!(d.config && d.config.skip_env_check);
@@ -1139,19 +1220,27 @@ async function boot(){
     $("#cands").value = (d.candidates || []).join("\n");
     S.candsSaved = $("#cands").value;
     $("#candCount").textContent = (d.candidates || []).length + " 项";
+    if(d.run_id != null) S.runId = d.run_id;
+    S.finishReason = d.finish_reason || "";
+    S.duration = (d.duration != null) ? d.duration : null;
     if(d.results && d.results.length){
       S.results = d.results;
-      S.done = d.done; S.total = d.total; S.since = d.results.length;
+      S.done = d.done; S.total = d.total; S.entriesTotal = d.entries_total || S.results.length; S.since = d.results.length;
       S.t0 = Date.now() - (d.elapsed||0)*1000;
-      render();
-      $("#progText").textContent = "上次测试结果（" + d.finished + "）";
+      render();                            // 用时显示走 duration，不拿距今时长冒充
+      const why = S.finishReason === "stopped" ? "，已停止"
+                : S.finishReason === "error" ? "，出错" : "";
+      $("#progText").textContent = "上次测试结果（" + (d.finished || "") + why + "）";
     }
     if(d.running) attachRunning(d);
   }catch(e){ toast("初始化失败：" + e.message); }
 }
 
 function attachRunning(d){
-  S.running = true; S.total = d.total; S.done = d.done;
+  S.running = true; S.total = d.total; S.done = d.done; S.entriesTotal = d.entries_total || 0;
+  if(d.run_id != null) S.runId = d.run_id;
+  if(d.phase) S.phase = d.phase;
+  S.since = (d.results || []).length;
   S.t0 = Date.now() - (d.elapsed||0)*1000;
   lockUI(true);
   loop();
@@ -1171,61 +1260,111 @@ $("#conc").oninput = e => $("#concOut").textContent = e.target.value;
 /* ---------- run ---------- */
 function lockUI(run){
   S.running = run;
-  ["sni","tries","conc","btnSave"].forEach(id=>{
+  if(run) S.offlineUnlocked = false;
+  ["sni","tries","conc","btnSave","cands"].forEach(id=>{   // 候选框一并锁，和其它控件一致
     $("#"+id).disabled = run;
   });
   document.querySelectorAll("#ports button").forEach(b=>{ b.disabled = run; });
   ["btnImport","btnClear"].forEach(id=>{ $("#"+id).disabled = run; });
-  $("#btnRun").disabled = run || !CONN.ok;
-  $("#btnStop").disabled = !run;
+  $("#btnRun").disabled = run || !CONN.ok || S.starting || DEMO_MODE;
+  const stopBtn = $("#btnStop");
+  if(run){ stopBtn.disabled = false; stopBtn.textContent = "停止"; }
+  else { stopBtn.disabled = true; stopBtn.textContent = "停止"; S.stopping = false; }
   document.querySelectorAll("#fam button").forEach(b=>b.disabled = run);
   if(run) setChip("run");
   else if(CHIP === "run" || CHIP === "done") setChip(CONN.ok ? "ok" : "off");
 }
 
+/* SNI 校验：只接受合法域名。误填的 :端口自动剥离并提示；IP / 非法字符直接拦下说清原因 */
+function validateSni(raw){
+  let v = (raw || "").trim();
+  if(!v) return {error:"empty"};
+  if(/^[a-z][a-z0-9+.-]*:\/\//i.test(v) || /[\/\s?#@]/.test(v)) return {error:"format"};
+  let stripped = false;
+  const pm = v.match(/^(.+):(\d{1,5})$/);
+  if(pm){ v = pm[1]; stripped = true; }
+  if(v.includes(":")) return {error:"ip"};                       // IPv6 / 残留冒号
+  if(/^\d{1,3}(\.\d{1,3}){3}$/.test(v)) return {error:"ip"};      // IPv4
+  const host = v.replace(/\.$/, "").toLowerCase();
+  const label = "[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?";
+  const re = new RegExp("^" + label + "(?:\\." + label + ")+$");
+  if(host.length > 253 || !re.test(host) || !/(?:[a-z]{2,}|xn--[a-z0-9-]+)$/.test(host))
+    return {error:"format"};
+  return {value:host, stripped};
+}
+
 async function start(ignoreEnv){
-  const sni = $("#sni").value.trim();
-  if(!sni){ sniHint("empty"); return; }
-  if(/^[a-z][a-z0-9+.-]*:\/\//i.test(sni) || /[\/\s]/.test(sni)){
-    sniHint("format"); return;
+  if(S.starting || S.running) return;                 // 防重入：双击 / Ctrl+Enter 只进一次
+  if(DEMO_MODE){ toast("演示模式没有后端，不能测速"); return; }
+  if(modalOpen() && !ignoreEnv) return;               // 弹窗开着时不偷偷启动
+  const chk = validateSni($("#sni").value);
+  if(chk.error){ sniHint(chk.error); return; }
+  const sni = chk.value;
+  if(chk.stripped || $("#sni").value.trim() !== sni){
+    $("#sni").value = sni;
+    if(chk.stripped) toast("SNI 里误填的端口已自动去掉：" + sni);
   }
   const ports = selectedPorts();
   if(!ports.length){ toast("至少选一个端口"); return; }
   const tries = Math.min(10, Math.max(1, parseInt($("#tries").value)||2));
   const conc  = Math.min(64, Math.max(4, parseInt($("#conc").value)||32));
 
-  // 先体检：TUN 会改路径必须拦；系统代理 / 代理进程只是提示，可以「仍要测速」放行
+  S.starting = true;
+  const runBtn = $("#btnRun"), runText = runBtn.textContent;
+  runBtn.disabled = true; runBtn.textContent = "启 动 中 …";
   try{
-    const g = await api("/api/check-env");
-    if(g.blocked){ showVpn((g.hard && g.hard.length) ? g.hard : g.items, true); return; }
-    if(!ignoreEnv && !S.envSkip && (g.soft || []).length){ showVpn(g.soft, false); return; }
-  }catch(e){ /* 体检本身出错就别拦，后端 /api/run 还会再判一次 */ }
+    // 先体检：TUN 会改路径必须拦；系统代理 / 代理进程只是提示，可以「仍要测速」放行
+    try{
+      const g = await api("/api/check-env");
+      if(g.blocked){
+        const hard = !!(g.hard && g.hard.length);
+        showVpn(hard ? g.hard : (g.items || g.soft), hard);
+        return;
+      }
+      if(!ignoreEnv && !S.envSkip && (g.soft || []).length){ showVpn(g.soft, false); return; }
+    }catch(e){ /* 体检本身出错就别拦，后端 /api/run 还会再判一次 */ }
 
-  // 候选列表每次都以后台实际内容为准：先校验非空，再同步过去
-  const list = candList();
-  if(!list.length){ toast("候选列表是空的，先点「导入」或粘贴几行"); return; }
-  const text = $("#cands").value.trim();
-  try{
-    const sv = await api("/api/candidates", {text});
-    if(!sv.count){ toast("候选列表是空的，先点「导入」或粘贴几行入口"); return; }
-    S.candsSaved = text;
-    $("#candCount").textContent = sv.count + " 项";
-  }catch(e){ toast("保存候选失败：" + e.message); return; }
+    // 候选列表每次都以后台实际内容为准：先校验非空，再同步过去
+    const list = candList();
+    if(!list.length){ toast("候选列表是空的，先点「导入」或粘贴几行"); return; }
+    const text = $("#cands").value.trim();
+    try{
+      const sv = await api("/api/candidates", {text});
+      if(!sv.count){ toast("候选列表是空的，先点「导入」或粘贴几行入口"); return; }
+      S.candsSaved = text;
+      $("#candCount").textContent = sv.count + " 项";
+    }catch(e){ toast("保存候选失败：" + e.message); return; }
 
-  S.results = []; S.since = 0; S.done = 0; S.total = 0; S.t0 = Date.now(); S.phase = "resolve";
-  render();
-  try{
-    const d = await api("/api/run", {sni, port: ports[0], ports, tries, concurrency:conc, family:S.family,
-                                     ignore_env: !!ignoreEnv});
+    let d;
+    try{
+      d = await api("/api/run", {sni, port: ports[0], ports, tries, concurrency:conc, family:S.family,
+                                 ignore_env: !!ignoreEnv});
+    }catch(e){ toast("启动失败：" + e.message); return; }
     if(d.error){
-      if(d.blocked) showVpn((d.hard && d.hard.length) ? d.hard : d.items, !(d.soft && d.soft.length && !d.hard));
-      else toast(d.error);
+      /* 启动被拒：旧榜单和进度文案原样保留，别先清了再说 */
+      if(d.blocked){
+        const hard = !!(d.hard && d.hard.length);
+        showVpn(hard ? d.hard : (d.soft && d.soft.length ? d.soft : d.items), hard);
+      }else{
+        toast(d.error);
+        if(/正在/.test(d.error)) reattach();   // 别处已在测：把那一轮挂回来
+      }
       return;
     }
-    S.total = d.total; S.running = true;
+    /* 后端确认启动成功，才清旧结果 */
+    S.results = []; S.since = 0; S.done = 0; S.total = d.total || 0; S.entriesTotal = d.entries_total || 0;
+    S.t0 = Date.now(); S.phase = "resolve";
+    S.finishReason = ""; S.duration = null;
+    if(d.run_id != null) S.runId = d.run_id;
+    seenRows.clear(); lastTopSig = "";
+    render();
     lockUI(true);
     loop();
-  }catch(e){ toast("启动失败：" + e.message); }
+  }finally{
+    S.starting = false;
+    runBtn.textContent = runText;
+    runBtn.disabled = S.running || !CONN.ok || DEMO_MODE;
+  }
 }
 
 /* ---------- SNI 引导：空着点测速时高亮输入框并展开说明 ---------- */
@@ -1237,7 +1376,9 @@ function sniHint(why){
   el.classList.add("bad");
   el.focus();
   toast(why === "format"
-        ? "只填域名，别带 https:// 或路径，例如 cdn-test.example.com"
+        ? "只填合法域名，别带 https://、路径或下划线，例如 cdn-test.example.com"
+        : why === "ip"
+        ? "这里要填域名，不能填 IP —— 填你在 Cloudflare 开了橙云的那个子域"
         : "先填入你的 CDN 域名 —— 下面有说明，看一眼就知道填什么");
 }
 
@@ -1269,8 +1410,40 @@ function showVpn(items, hard){
 function hideVpn(){ $("#vpnMask").classList.remove("on"); }
 
 async function stop(){
-  try{ await api("/api/stop", {}); }catch(e){}
-  toast("已停止");
+  if(!S.running || S.stopping || DEMO_MODE) return;
+  S.stopping = true;
+  const btn = $("#btnStop");
+  btn.disabled = true; btn.textContent = "停止中…";
+  try{
+    await api("/api/stop", {});
+    toast("已请求停止，等正在跑的收尾…");   // 真停下由 tick 按 finish_reason 报
+  }catch(e){
+    S.stopping = false;
+    btn.disabled = !CONN.ok; btn.textContent = "停止";
+    toast("停止失败：" + e.message);
+  }
+}
+
+/* 一轮结束时的文案：按 finish_reason 区分完成 / 已停止 / 出错，done<total 不报完成 */
+function finishText(reason){
+  const r = reason || (S.total && S.done < S.total ? "stopped" : "done");
+  if(r === "stopped"){
+    $("#progText").innerHTML = "已停止 · 已完成 <b>" + S.done + "</b> / " + S.total;
+    $("#boardNote").textContent = "已停止";
+    setChip(CONN.ok ? "ok" : "off");
+    toast("已停止，共完成 " + S.done + " / " + S.total);
+  }else if(r === "error"){
+    $("#progText").innerHTML = "测速出错 · 已完成 <b>" + S.done + "</b> / " + S.total;
+    $("#boardNote").textContent = "出错";
+    setChip(CONN.ok ? "ok" : "off");
+    toast("测速出错，已完成 " + S.done + " / " + S.total);
+  }else{
+    $("#progText").innerHTML = "测试完成 · 共 <b>" + (S.entriesTotal || S.results.length) + "</b> 个入口";
+    $("#boardNote").textContent = "最终榜单";
+    setChip("done");
+    setTimeout(()=>{ if(CHIP === "done") setChip(CONN.ok ? "ok" : "off"); }, 4000);
+    toast("测速完成，共 " + (S.entriesTotal || S.results.length) + " 个入口");
+  }
 }
 
 function loop(){
@@ -1283,21 +1456,34 @@ async function tick(){
   try{ d = await api("/api/progress?since=" + S.since); }
   catch(e){ S.poll = setTimeout(tick, 900); return; }
 
+  if(d.run_id != null && S.runId != null && d.run_id !== S.runId){
+    /* 换了一轮（别处启动的）：旧游标作废。这一包 entries 是按旧 since 取的，可能缺开头，
+       丢掉重拉全量，别把两轮结果拼在一起 */
+    S.runId = d.run_id;
+    if(S.since > 0){
+      S.results = []; S.since = 0; seenRows.clear(); lastTopSig = "";
+      S.poll = setTimeout(tick, 60);
+      return;
+    }
+    S.results = []; seenRows.clear(); lastTopSig = "";
+  }
+  if(d.run_id != null) S.runId = d.run_id;
+  if(d.reset){ S.results = []; seenRows.clear(); lastTopSig = ""; }
   if(d.entries && d.entries.length){
     d.entries.forEach(e=>S.results.push(e));
-    S.since = d.since;
   }
+  if(typeof d.since === "number") S.since = d.since;
   S.done = d.done; S.total = d.total; S.phase = d.phase;
+  if(d.entries_total != null) S.entriesTotal = d.entries_total;
+  if(d.finish_reason != null) S.finishReason = d.finish_reason;
+  if(d.duration != null) S.duration = d.duration;
   render();
 
   if(d.running){ S.poll = setTimeout(tick, 320); }
   else{
     lockUI(false);
-    setChip("done");
-    setTimeout(()=>{ if(CHIP === "done") setChip(CONN.ok ? "ok" : "off"); }, 4000);
-    $("#progText").innerHTML = "测试完成 · 共 <b>" + S.total + "</b> 个入口";
-    $("#boardNote").textContent = "最终榜单";
-    toast("测速完成，共 " + S.total + " 个入口");
+    render();
+    finishText(S.finishReason);
   }
 }
 
@@ -1306,25 +1492,45 @@ async function tick(){
 function epText(r){
   const ip = r.ip || "";
   const host = (r.family === "v6" && ip.includes(":")) ? "[" + ip + "]" : ip;
-  return host + ":" + (r.port || "");
+  return r.port ? host + ":" + r.port : host;    // 缺端口别复制出带尾冒号的文本
 }
 
+/* 排名按后端 score（惩罚丢包后的分，越小越好）；score 为 null 的排后面，再按延迟 */
+function cmpScore(a, b){
+  const sa = (a.score == null) ? Infinity : a.score;
+  const sb = (b.score == null) ? Infinity : b.score;
+  if(sa !== sb) return sa - sb;
+  return (a.ms == null ? Infinity : a.ms) - (b.ms == null ? Infinity : b.ms);
+}
+function usableSorted(){
+  return S.results.filter(r=>r.usable).sort(cmpScore);
+}
+
+const seenRows = new Set();       // 已出现过的行（fresh 动画只给新行）
+let lastTopSig = "";              // 上次榜单签名：没变化就不重建 tbody，点行复制才可靠
+
 function render(){
-  const usable = S.results.filter(r=>r.usable).sort((a,b)=>a.ms-b.ms);
+  const usable = usableSorted();
+  S.usable = usable;
   const blocked = S.results.filter(r=>r.status==="被CF拦截").length;
   const origin  = S.results.filter(r=>r.status==="回源异常").length;
   const noncf   = S.results.filter(r=>r.status==="非CF节点").length;
-  const dead    = S.results.filter(r=>!r.usable && !["被CF拦截","回源异常","非CF节点"].includes(r.status)).length;
+  const resp    = S.results.filter(r=>r.status==="响应异常").length;
+  const dead    = S.results.filter(r=>!r.usable &&
+    !["被CF拦截","回源异常","非CF节点","响应异常"].includes(r.status)).length;
 
+  const fastest = usable.length ? Math.min.apply(null, usable.map(r=>r.ms)) : null;
   $("#kOk").innerHTML = usable.length + "<em>个</em>";
-  $("#kFast").innerHTML = usable.length ? (usable[0].ms + "<em>ms</em>") : "—";
+  $("#kFast").innerHTML = usable.length ? (fastest + "<em>ms</em>") : "—";
   $("#kAvg").innerHTML = usable.length
     ? (Math.round(usable.reduce((s,r)=>s+r.ms,0)/usable.length) + "<em>ms</em>") : "—";
   $("#kDone").innerHTML = S.done + "<em>/" + S.total + "</em>";
   $("#mBlock").textContent = blocked;
   $("#mOrigin").textContent = origin;
   $("#mNonCf").textContent = noncf;
+  $("#mResp").textContent = resp;
   $("#mDead").textContent = dead;
+  $("#btnCsv").disabled = DEMO_MODE || !CONN.ok || !S.results.length;
 
   const pct = S.total ? Math.min(100, S.done / S.total * 100) : 0;
   $("#fill").style.width = pct.toFixed(1) + "%";
@@ -1334,59 +1540,107 @@ function render(){
       ? "正在解析域名 · 已完成 <b>" + S.done + "</b> / " + S.total
       : "正在测速 · 已完成 <b>" + S.done + "</b> / " + S.total;
   }
-  $("#mTime").textContent = ((Date.now() - S.t0)/1000).toFixed(1) + "s";
+  /* 用时：跑着显示实时耗时；结束/上次结果用后端 duration，不算距今时长 */
+  $("#mTime").textContent = S.running
+    ? ((Date.now() - S.t0)/1000).toFixed(1) + "s"
+    : (S.duration != null ? Number(S.duration).toFixed(1) + "s" : "0.0s");
 
   const top = usable.slice(0, MAXROWS);
+  S.top = top;
   const tbody = $("#tbody");
   if(!top.length){
-    if(!S.running){
-      tbody.innerHTML = '<tr><td colspan="8"><div class="empty"><div class="ico">◎</div>还没有数据<p>点击左侧「开始测速」，榜单会随进度实时刷新</p></div></td></tr>';
+    let sig, html;
+    if(S.results.length && !S.running){
+      sig = "none:" + S.results.length + ":" + blocked + "/" + origin + "/" + noncf + "/" + resp + "/" + dead;
+      html = '<tr><td colspan="8"><div class="empty"><div class="ico">◎</div>本轮无可用入口'
+        + '<p>被拦截 ' + blocked + ' · 回源异常 ' + origin + ' · 非CF节点 ' + noncf
+        + ' · 响应异常 ' + resp + ' · 不通 ' + dead + '</p></div></td></tr>';
+    }else if(S.running){
+      sig = "running-empty";
+      html = '<tr><td colspan="8"><div class="empty"><div class="ico">◎</div>正在测速…'
+        + '<p>可用入口会随进度实时出现在这里</p></div></td></tr>';
+    }else{
+      sig = "empty";
+      html = '<tr><td colspan="8"><div class="empty"><div class="ico">◎</div>还没有数据'
+        + '<p>点击左侧「开始测速」，榜单会随进度实时刷新</p></div></td></tr>';
     }
+    if(sig !== lastTopSig){ lastTopSig = sig; tbody.innerHTML = html; }
     return;
   }
 
-  const best = top[0].ms;
-  const worst = top[top.length-1].ms || 1;
+  const sig = top.map(r=>[r.domain,r.ip,r.port,r.ms,r.ok,r.tries,r.status,r.score].join("|")).join(";");
+  $("#boardNote").textContent = S.running ? "实时" : "最终榜单";
+  if(sig === lastTopSig) return;          // 榜单没变：不重建，选区/点击都不受影响
+  lastTopSig = sig;
+
+  const best = Math.min.apply(null, top.map(r=>r.ms));
   const rows = top.map((r,i)=>{
     const cls = r.ms <= 420 ? "fast" : r.ms <= 800 ? "mid" : "slow";
     const rankCls = i===0 ? "g1" : i===1 ? "g2" : i===2 ? "g3" : "";
     const w = Math.max(6, Math.round(best / r.ms * 100));
-    const dots = "●".repeat(r.ok) + "○".repeat(Math.max(0, r.tries - r.ok));
+    const dots = "●".repeat(r.ok || 0) + "○".repeat(Math.max(0, (r.tries || 0) - (r.ok || 0)));
     const stCls = r.status === "可用" ? "ok" : "warn";
     const ep = epText(r);
-    return '<tr class="fresh" data-copy="' + ep + '" title="点击复制 ' + ep + '">' +
+    const key = [r.domain, r.ip, r.port].join("|");
+    const fresh = seenRows.has(key) ? "" : "fresh";
+    seenRows.add(key);
+    /* 文本与属性全部转义；复制靠行索引从 S.top 取值，不把端点拼进 data 属性 */
+    return '<tr class="' + fresh + '" data-idx="' + i + '" title="点击复制 ' + esc(ep) + '">' +
       '<td><div class="rk ' + rankCls + '">' + (i+1) + '</div></td>' +
-      '<td><div class="dom">' + r.domain + '</div><div class="ip">' + r.ip +
-        (r.asn ? '<span class="asn">' + r.asn + '</span>' : '') + '</div></td>' +
-      '<td><span class="pt">' + (r.port || "—") + '</span></td>' +
+      '<td><div class="dom">' + esc(r.domain) + '</div><div class="ip">' + esc(r.ip) +
+        (r.asn ? '<span class="asn">' + esc(r.asn) + '</span>' : '') + '</div></td>' +
+      '<td><span class="pt">' + esc(r.port || "—") + '</span></td>' +
       '<td><span class="pill ' + (r.family==="v6"?"v6":"v4") + '">' + (r.family==="v6"?"IPv6":"IPv4") + '</span></td>' +
-      '<td class="lat ' + cls + '"><b>' + r.ms + '</b><span>ms</span></td>' +
+      '<td class="lat ' + cls + '"><b>' + esc(r.ms) + '</b><span>ms</span></td>' +
       '<td class="barcell"><div class="bar"><i class="' + cls + '" style="width:' + w + '%"></i></div></td>' +
-      '<td><span class="dots' + (r.ok < r.tries ? ' bad' : '') + '">' + dots + '</span></td>' +
-      '<td><span class="st ' + stCls + '">' + r.status + '</span></td>' +
+      '<td><span class="dots' + ((r.ok || 0) < (r.tries || 0) ? ' bad' : '') + '">' + dots + '</span></td>' +
+      '<td><span class="st ' + stCls + '">' + esc(r.status) + '</span></td>' +
       '</tr>';
   });
   tbody.innerHTML = rows.join("");
-  $("#boardNote").textContent = S.running ? "实时" : "最终榜单";
 }
 
 $("#tbody").addEventListener("click", async (e)=>{
   const tr = e.target.closest("tr");
-  if(!tr || !tr.dataset.copy) return;
-  const ep = tr.dataset.copy;
+  if(!tr || tr.dataset.idx === undefined) return;
+  const r = (S.top || [])[Number(tr.dataset.idx)];
+  if(!r) return;
+  const ep = epText(r);
   try{ await navigator.clipboard.writeText(ep); toast("已复制 " + ep); }
   catch(_){ toast("复制失败，请手动选择"); }
 });
 
 $("#btnCopy").onclick = async ()=>{
-  const top = S.results.filter(r=>r.usable).sort((a,b)=>a.ms-b.ms).slice(0,MAXROWS);
+  const top = usableSorted().slice(0,MAXROWS);
   if(!top.length){ toast("还没有可用结果"); return; }
   const txt = top.map(epText).join("\n");
   try{ await navigator.clipboard.writeText(txt); toast("已复制 " + top.length + " 个 IP:端口"); }
   catch(_){ toast("复制失败"); }
 };
 
-$("#btnCsv").onclick = ()=>{ window.location.href = "/api/export.csv"; };
+$("#btnCsv").onclick = async ()=>{
+  if(DEMO_MODE){ toast("演示模式没有后端，不能导出 CSV"); return; }
+  if(!CONN.ok){ toast("与测速台断开，恢复连接后再导出"); return; }
+  if(!S.results.length){ toast("还没有结果，先测一轮再导出"); return; }
+  const btn = $("#btnCsv");
+  btn.disabled = true;
+  try{
+    const r = await apiRaw("/api/export.csv", {cache:"no-store"});
+    if(!r.ok) throw new Error("HTTP " + r.status);
+    const blob = await r.blob();
+    let name = "cf-pick.csv";
+    const cd = r.headers.get("Content-Disposition") || "";
+    const m = cd.match(/filename\*?=(?:UTF-8'')?"?([^";]+)"?/i);
+    if(m){ try{ name = decodeURIComponent(m[1]); }catch(e){ name = m[1]; } }
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url; a.download = name;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(()=>URL.revokeObjectURL(url), 4000);
+    toast("已导出 CSV");
+  }catch(e){ toast("导出失败：" + e.message); }   // 失败留在本页，榜单不丢
+  finally{ btn.disabled = DEMO_MODE || !CONN.ok || !S.results.length; }
+};
 
 $("#btnRun").onclick = () => start();   // 别直接挂 start：onclick 会把 Event 当第一个参数传进去
 $("#btnStop").onclick = stop;
@@ -1427,6 +1681,7 @@ $("#vpnGo").onclick = async ()=>{
 };
 
 $("#btnSave").onclick = async ()=>{
+  if(DEMO_MODE){ toast("演示模式没有后端，不能保存"); return; }
   const txt = $("#cands").value;
   try{
     const d = await api("/api/candidates", {text: txt});
@@ -1544,13 +1799,17 @@ $("#btnClear").onclick = ()=>{
 
 $("#cands").addEventListener("input", refreshCandCount);
 window.addEventListener("resize", placeMenu);
-window.addEventListener("scroll", ()=>{
-  if($("#impMenu").classList.contains("on")) toggleMenu(false);
+window.addEventListener("scroll", e=>{
+  const m = $("#impMenu");
+  if(!m.classList.contains("on")) return;
+  if(e.target && e.target.nodeType === 1 && m.contains(e.target)) return;  // 菜单自己滚不关
+  toggleMenu(false);
 }, true);
 
 /* ---------- 退出：页面内弹窗问一句，选完再把请求发给后端 ---------- */
 function openExitDlg(){
-  if(S.running){ try{ api("/api/stop", {}); }catch(e){} }   // 先把测速停下再说
+  if(DEMO_MODE){ toast("演示模式没有后端进程可退出"); return; }
+  /* 只打开弹窗不停测速：取消 / 收托盘时任务照常跑，只有确认彻底退出才停 */
   $("#exitMask").classList.add("on");
   $("#btnClose").disabled = true;
 }
@@ -1563,8 +1822,20 @@ async function doExit(mode){
   $("#btnClose").disabled = true;
   // 先把遮罩铺好再发请求：彻底退出时进程 0.25 秒后就没了，晚了就看不见反馈
   if(mode === "exit") showQuitting(); else showTray();
-  try{ await api("/api/exit", {mode}); }
-  catch(e){ if(mode === "exit") showDead(); else closeExitDlg(); }
+  try{
+    if(mode === "exit" && S.running){
+      try{ await api("/api/stop", {}); }catch(e){}   // 确认彻底退出才停测速
+    }
+    await api("/api/exit", {mode});
+  }catch(e){
+    if(mode === "exit"){ showDead(); return; }
+    /* 收托盘失败：撤掉遮罩、恢复状态，回到退出弹窗让用户重选，别假装已最小化 */
+    S.minimized = false;
+    $("#goneMask").classList.remove("on");
+    setBeatDelay();
+    $("#exitMask").classList.add("on");
+    toast("收进托盘失败：" + e.message);
+  }
 }
 
 $("#btnClose").onclick = openExitDlg;
@@ -1583,7 +1854,7 @@ $("#chipSvc").onclick = async ()=>{
 $("#goneBack").onclick = ()=> restoreUI();
 
 document.addEventListener("keydown", e=>{
-  if((e.ctrlKey||e.metaKey) && e.key === "Enter"){ e.preventDefault(); if(!S.running) start(); }
+  if((e.ctrlKey||e.metaKey) && e.key === "Enter"){ e.preventDefault(); if(!S.running && !S.starting && !modalOpen()) start(); }
   if(e.key === "Escape"){
     if($("#exitMask").classList.contains("on")) closeExitDlg();
     else if($("#impMenu").classList.contains("on")) toggleMenu(false);

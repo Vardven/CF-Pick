@@ -1,9 +1,9 @@
 # CF-Pick · Cloudflare 入口优选测速台
 
 并发测几百个 Cloudflare 优选域名 / IP，**按真实回源链路**排名，实时出 TOP 20 榜单。
-单文件 Windows 程序，双击即用，不需要 Python、不需要命令行。
+单文件 Windows x64 程序，双击即用，不需要 Python、不需要命令行。
 
-![platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0a7bd4?style=flat-square)
+![platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0a7bd4?style=flat-square)
 ![python](https://img.shields.io/badge/python-3.9%2B-3776ab?style=flat-square&logo=python&logoColor=white)
 ![license](https://img.shields.io/badge/license-MIT-22c55e?style=flat-square)
 ![release](https://img.shields.io/github/v/release/Vardven/CF-Pick?style=flat-square)
@@ -35,13 +35,13 @@ CF-Pick 复刻真实代理行为：连到候选 IP，用**你自己的域名做 
 |---|---|---|
 | 域名没走 CF（灰云） | 直连到别人服务器，照样返回 404 | `非CF节点` |
 | 落在 CF 中国合作节点 | 172.64.52.x 这类京东云节点，只服务企业版 | `被CF拦截`（403） |
-| 源站没起来 / 证书错 | CF 自己报错 | `回源异常`（52x / 530） |
+| 源站没起来 / 证书错 | CF 自己报错 | `回源异常`（502 / 503 / 504 / 520–527 / 530） |
 
 ---
 
 ## 特性
 
-- **一键跑完全程** —— 内置 414 个在用优选域名，并发 40 下约 75 秒出榜
+- **一键跑完全程** —— 内置 413 个在用优选域名，默认并发 32 约 75 秒出榜
 - **真实回源校验** —— 内置 CF 官方 22 个网段（15×IPv4 + 7×IPv6）与 CF 自有 AS 段，两者都不沾的地址直接剔除
 - **IPv4 / IPv6 分开测** —— 同域名同时测 A 与 AAAA，榜单标出各自延迟
 - **六个端口可多选** —— `443 / 8443 / 2053 / 2083 / 2087 / 2096` 勾几个就并行测几个，同 IP 不同端口独立排名
@@ -49,7 +49,7 @@ CF-Pick 复刻真实代理行为：连到候选 IP，用**你自己的域名做 
 - **一键取用** —— 「复制 TOP20」直接粘进客户端；「导出 CSV」带 BOM，Excel 不乱码
 - **代理开着也能测** —— 系统代理 / PAC / 代理进程只提示不拦，只有 TUN / 虚拟网卡会拦下
 - **四套配色** —— 暗色 / 亮色 / 粉色 / 橙色，选完记进配置
-- **零依赖、纯标准库** —— 单文件 exe，配置与候选清单写在 exe 同级；前端是一个 `ui.html`，无框架、无 npm
+- **测速引擎纯标准库** —— 单文件 exe，配置与候选清单写在 exe 同级；内嵌窗口依赖 pywebview（缺了自动退回浏览器模式）；前端是一个 `ui.html`，无框架、无 npm
 
 ---
 
@@ -59,7 +59,7 @@ CF-Pick 复刻真实代理行为：连到候选 IP，用**你自己的域名做 
 2. 双击运行。窗口是程序自己的（不是浏览器标签页），无边框、无地址栏
 3. 左栏填 **SNI / Host** —— 你在 CF 里开了橙云的那个子域，例如 `cdn-test.example.com`（出厂为空，灰字只是提示）
 4. 展开左下 **候选入口**，点「导入」选一套清单（同样出厂为空，不导入没东西可测）：
-   - **优选域名库** —— 414 个在线优选域名，最省事
+   - **优选域名库** —— 413 个在线优选域名，最省事
    - **CF 官方 IP 段** —— 22 个边缘网段每段撒点，共 66 个入口
    - **AS13335 网段**（150）/ **AS209242 网段**（60）—— 按 AS 宣告的 IPv4 段均匀撒点
 
@@ -115,9 +115,10 @@ CF-Pick 复刻真实代理行为：连到候选 IP，用**你自己的域名做 
 
 | 状态 | 含义 | 结论 |
 |---|---|---|
-| `200` `301` `400` `404` … | 请求到达你的源站并被应答 | ✅ 可用 |
+| `200` `301` `400` `404` …（其余 2xx–4xx） | 请求到达你的源站并被应答 | ✅ 可用 |
 | `403` | CF 层就拒了：Host / SNI 不对，或是 CF 中国合作节点 | ❌ 被CF拦截 |
-| `521` `522` `523` `525` `530` | CF 连不上 / 握不上 / 解析不到你的源站 | ❌ 回源异常 |
+| `502` `503` `504`、`520`–`527`、`530` | CF 连不上 / 握不上 / 解析不到你的源站 | ❌ 回源异常 |
+| 无有效状态行 / 其余 5xx | 响应不是正常 HTTP，或源站 / 中间层报错，确认不了回源通路 | ❌ 响应异常 |
 | 超时 / 连不上 | — | ❌ 淘汰 |
 | IP 既不在官方段、也不在 CF 自有 AS | 该域名没走 CF | ❌ 非CF节点 |
 
@@ -149,7 +150,7 @@ CF-Pick 复刻真实代理行为：连到候选 IP，用**你自己的域名做 
 | 地址族 | 自动 | 自动 = A + AAAA 都测，各取前 2 个地址 |
 | 候选入口 | 空 | 不导入不粘贴就没什么可测；导入的 IP 是「网段撒点」，不是全量扫段 |
 
-AS 网段库 `cf-asn.txt` 生成于 2026-11-23，数据来自 RIPE Stat 的 `announced-prefixes`（只收 IPv4）。想刷新就重新拉 `https://stat.ripe.net/data/announced-prefixes/data.json?resource=AS13335` 覆盖它，格式是 `[ASxxxxx] 名称` 开头、后面每行一个前缀。
+AS 网段库 `cf-asn.txt` 生成于 2026-11-23，数据来自 RIPE Stat 的 `announced-prefixes`（只收 IPv4）。文件格式是纯文本分组：`[ASxxxxx] 名称` 一行组头，后面每行一个 IPv4 前缀，共四组（AS13335 / AS209242 / AS395747 / AS202623）。刷新是手工活，仓库里没有生成脚本，**不要拿 RIPE 返回的 JSON 直接覆盖这个文件**——格式对不上，AS 预置和「非CF节点」的 AS 判定层会一起失效。正确做法：四个 AS 分别拉 `https://stat.ripe.net/data/announced-prefixes/data.json?resource=AS13335`（把末尾换成另外三个 AS 号），取返回里 `data.prefixes` 的 `prefix` 字段、只留 IPv4（不含冒号的），按原文件的组头顺序整理成上面的文本格式再保存。改完打开界面确认「导入」里四套清单都在、条数正常。
 
 ---
 
@@ -191,31 +192,38 @@ PyInstaller 单文件 exe 的自解压特征会触发误报，加信任即可；
 
 ## 从源码构建
 
+发布的 exe 只支持 **Windows 10/11 x64**。macOS / Linux 没有现成包，只能源码运行或照下面自己打包，走浏览器模式；内嵌窗口、系统托盘、单实例互斥、代理体检里的 Win32 检查都是 Windows 专属，在 macOS / Linux 上自动跳过或查不到结果（等于不拦），测速本身不受影响。
+
 ```bash
 git clone https://github.com/Vardven/CF-Pick.git
 cd CF-Pick
-python -m pip install pyinstaller pywebview
+# Windows（版本与 CI 对齐：pyinstaller 锁 6.22.3，pywebview 锁 6.x）
+python -m pip install "pyinstaller==6.22.3" "pywebview>=6.0,<7"
 python gen_icon.py            # 生成 icon.ico（纯标准库，不需要 Pillow）
 
-# Windows：--add-data 用分号
-python -m PyInstaller --noconfirm --onefile --noconsole --name CF-Pick ^
-  --icon icon.ico --collect-all webview --hidden-import webview.platforms.winforms ^
-  --hidden-import clr --add-data "ui.html;." --add-data "cf-domains.txt;." ^
+# Windows：--add-data 用分号；splash.png 已在仓库里，--splash 带上启动图
+python -m PyInstaller --noconfirm --clean --onefile --noconsole --name CF-Pick ^
+  --icon icon.ico --splash splash.png --collect-all webview ^
+  --hidden-import webview.platforms.winforms --hidden-import clr ^
+  --add-data "ui.html;." --add-data "cf-domains.txt;." ^
   --add-data "cf-asn.txt;." cfpick.py
 
-# macOS / Linux：--add-data 用冒号；内嵌窗口只做 Windows，这两边走浏览器模式
-python -m PyInstaller --noconfirm --onefile --name CF-Pick \
+# macOS / Linux：不用装 pywebview；--add-data 用冒号，走浏览器模式
+python -m pip install "pyinstaller==6.22.3"
+python -m PyInstaller --noconfirm --clean --onefile --name CF-Pick \
   --add-data "ui.html:." --add-data "cf-domains.txt:." --add-data "cf-asn.txt:." cfpick.py
 ```
 
-Windows 上也可以直接双击 `build.cmd`。内嵌窗口依赖 [pywebview](https://pywebview.flowrl.com/) 和系统的 Edge WebView2 运行时；缺任一个都不崩，只是退回浏览器模式（`CF_PICK_BROWSER=1` 可强制）。只想调界面的话，`ui.html` 用浏览器直接打开就是一份演示数据。
+Windows 上也可以直接双击 `build.cmd`（依赖缺失或版本不对时它会自己装，失败会停下来报错）：exe 输出到**仓库的父目录** `..\CF-Pick.exe`，仓库内 `dist\CF-Pick.exe` 也有一份。内嵌窗口依赖 [pywebview](https://pywebview.flowrl.com/) 和系统的 Edge WebView2 运行时；缺任一个都不崩，只是退回浏览器模式（`CF_PICK_BROWSER=1` 可强制）。只想调界面的话，`ui.html` 用浏览器直接打开就是一份演示数据。
 
 **发布节奏**：推 `v*` tag 会触发 CI 构建并发布。
 
 | tag | 类型 | 用途 |
 |---|---|---|
-| `v1.2.4-rc` | 滚动预发布 | 一条开发线只占一条记录，改动攒着反复覆盖 |
-| `v1.2.4` | 正式版 | 收尾时打，自动成为 Latest |
+| `v1.2.4-rc`（带任何后缀都算） | 滚动预发布 | 一条开发线只占一条记录，改动攒着反复覆盖 |
+| `v1.2.4`（纯 `vX.Y.Z`） | 正式版 | 收尾时打，自动成为 Latest |
+
+打 tag 前先把 `cfpick.py` 里的 `VERSION` 改成与 tag 一致（预发布比对去掉后缀的基线，如 `v1.2.4-rc` 对 `VERSION = "1.2.4"`），对不上 CI 会直接失败、不发包。
 
 **目录**
 
@@ -231,7 +239,7 @@ CF-Pick/
 └─ .github/workflows/release.yml # 打 tag 自动构建并发布
 ```
 
-`gen_splash.py` 画出的 `splash.png` 必须与 `cfpick.py` 里自绘启动窗的第一帧对齐（`SPL_W` / `SPL_H` / `_spl_text` 的坐标），改一边要同步另一边，否则换窗那一下会跳。
+`gen_splash.py` 画出的 `splash.png` 必须与 `cfpick.py` 里自绘启动窗的第一帧对齐（`SPL_W` / `SPL_H` / `_spl_text` 的坐标），改一边要同步另一边，否则换窗那一下会跳。注意 CI 打包时用的是仓库里提交的 `splash.png`、不会重跑 `gen_splash.py`，所以改了 `gen_splash.py` 必须本地重新生成 `splash.png` 并一并提交，只改脚本发版不会生效（`gen_icon.py` 相反，CI 每次都会重跑生成 `icon.ico`）。
 
 ---
 

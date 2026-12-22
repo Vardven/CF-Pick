@@ -2,8 +2,13 @@
 """生成 CF-Pick.ico（纯标准库，无 PIL）。"""
 
 import math
+import os
 import struct
 import zlib
+
+# 输出写脚本所在目录，不写当前目录：从别处执行 `python 路径/gen_icon.py`
+# 时图标也要落回仓库根目录，否则构建会一声不吭地继续用旧 icon.ico
+HERE = os.path.dirname(os.path.abspath(__file__))
 
 BASE = 1024
 SIZES = [256, 128, 64, 48, 32, 16]
@@ -123,7 +128,9 @@ def main():
         rgba = downscale(buf, BASE, s)
         pngs.append((s, png_bytes(s, rgba)))
         print("  size", s, "ok")
-    with open("preview512.png", "wb") as f:
+    # 预览图实际是 256px，文件名就叫 preview256（旧名 preview512 名不副实；
+    # .gitignore 的 preview*.png 通配仍然覆盖，无其他地方引用这个文件）
+    with open(os.path.join(HERE, "preview256.png"), "wb") as f:
         f.write(png_bytes(256, downscale(buf, BASE, 256)))
 
     n = len(pngs)
@@ -133,9 +140,9 @@ def main():
     for s, d in pngs:
         dirs += struct.pack("<BBBBHHII", 0 if s >= 256 else s, 0 if s >= 256 else s, 0, 0, 1, 32, len(d), off)
         off += len(d)
-    with open("icon.ico", "wb") as f:
+    with open(os.path.join(HERE, "icon.ico"), "wb") as f:
         f.write(head + dirs + b"".join(d for _, d in pngs))
-    print("icon.ico written")
+    print("icon.ico written to", HERE)
 
 
 if __name__ == "__main__":
